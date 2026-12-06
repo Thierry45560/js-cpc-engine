@@ -58,7 +58,7 @@ propio disco o escribir un programa.
 | `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Máquina emulada. Por defecto: CPC 6128. |
 | `width` | 200 a 1600 (por defecto `640`) | Anchura de la pantalla en píxeles; la altura sigue la proporción del CPC. |
 | `crop` | `1` | Recorta a la zona activa del CPC, sin overscan (proporción 640/400). |
-| `ui` | `0` · `1` | Barra de controles translúcida (disquete, reset, sonido, pantalla completa), que aparece al pasar el ratón, con el foco y al tocar. `0` la quita para una pantalla desnuda. Por defecto: visible. |
+| `ui` | `0` · `1` | Barra de controles de solo texto en la parte superior (disquete, reset, sonido, pantalla completa), superpuesta a la imagen para no añadir altura. Aparece al pasar el ratón, con el foco y al tocar; `0` la quita para una pantalla desnuda. Por defecto: visible. |
 | `lang` | `fr`, `en`, `es` | Idioma del aviso «Haz clic para jugar». |
 
 Notas de integración:

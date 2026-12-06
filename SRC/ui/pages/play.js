@@ -160,9 +160,10 @@
     if (canvas) canvas.addEventListener('click', focusPlayer);
 
     /* ─────────────────────────────────────────────────────────────
-       BARRE DE CONTRÔLES — ?ui=0 pour l'écran nu
-       Disquette, reset protégé, son, plein écran. La barre apparaît au
-       mouvement de la souris, au focus clavier et au tap, puis s'efface.
+       BANDEAU DE CONTRÔLES — ?ui=0 pour l'écran nu
+       Texte seul, en haut de l'écran : disquette, reset protégé, son,
+       plein écran. Le bandeau apparaît au mouvement de la souris, au focus
+       clavier et au tap, puis s'efface.
        ───────────────────────────────────────────────────────────── */
 
     var SHOW_UI = params.get('ui') !== '0';
@@ -178,55 +179,76 @@
 
     var S = {
         fr: {
-            disk: 'Disquette', diskTitle: 'Insérer une disquette dans le lecteur A',
-            reset: 'Reset', confirm: 'Confirmer ?', resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
-            sound: 'Son', muted: 'Son coupé', soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
-            full: 'Plein écran', fullTitle: 'Passer en plein écran',
+            disk: 'Disquette', diskShort: 'Disq.', diskTitle: 'Insérer une disquette dans le lecteur A',
+            reset: 'Reset', resetShort: 'Reset', confirm: 'Confirmer ?', confirmShort: 'Conf. ?',
+            resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
+            sound: 'Son', soundShort: 'Son', muted: 'Son coupé', mutedShort: 'Muet',
+            soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
+            full: 'Plein écran', fullShort: 'Écran', fullTitle: 'Passer en plein écran',
             resetDone: 'CPC réinitialisé', resetAsk: 'Cliquez à nouveau pour réinitialiser',
             diskIn: 'Disquette A : '
         },
         en: {
-            disk: 'Disk', diskTitle: 'Insert a disk in drive A',
-            reset: 'Reset', confirm: 'Confirm?', resetTitle: 'Reset the CPC (double-click or long press)',
-            sound: 'Sound', muted: 'Muted', soundTitle: 'Mute', soundOnTitle: 'Unmute',
-            full: 'Full screen', fullTitle: 'Enter full screen',
+            disk: 'Disk', diskShort: 'Disk', diskTitle: 'Insert a disk in drive A',
+            reset: 'Reset', resetShort: 'Reset', confirm: 'Confirm?', confirmShort: 'Sure?',
+            resetTitle: 'Reset the CPC (double-click or long press)',
+            sound: 'Sound', soundShort: 'Sound', muted: 'Muted', mutedShort: 'Muted',
+            soundTitle: 'Mute', soundOnTitle: 'Unmute',
+            full: 'Full screen', fullShort: 'Screen', fullTitle: 'Enter full screen',
             resetDone: 'CPC reset', resetAsk: 'Click again to reset',
             diskIn: 'Drive A: '
         },
         es: {
-            disk: 'Disquete', diskTitle: 'Insertar un disquete en la unidad A',
-            reset: 'Reset', confirm: '¿Confirmar?', resetTitle: 'Reiniciar el CPC (doble clic o pulsación larga)',
-            sound: 'Sonido', muted: 'Sin sonido', soundTitle: 'Silenciar', soundOnTitle: 'Activar el sonido',
-            full: 'Pantalla completa', fullTitle: 'Pantalla completa',
+            disk: 'Disquete', diskShort: 'Disq.', diskTitle: 'Insertar un disquete en la unidad A',
+            reset: 'Reset', resetShort: 'Reset', confirm: '¿Confirmar?', confirmShort: '¿Seguro?',
+            resetTitle: 'Reiniciar el CPC (doble clic o pulsación larga)',
+            sound: 'Sonido', soundShort: 'Sonido', muted: 'Sin sonido', mutedShort: 'Mudo',
+            soundTitle: 'Silenciar', soundOnTitle: 'Activar el sonido',
+            full: 'Pantalla completa', fullShort: 'Pantalla', fullTitle: 'Pantalla completa',
             resetDone: 'CPC reiniciado', resetAsk: 'Haz clic otra vez para reiniciar',
             diskIn: 'Unidad A: '
         }
     }[lang] || null;
 
     if (!S) S = {
-        disk: 'Disquette', diskTitle: 'Insérer une disquette dans le lecteur A',
-        reset: 'Reset', confirm: 'Confirmer ?', resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
-        sound: 'Son', muted: 'Son coupé', soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
-        full: 'Plein écran', fullTitle: 'Passer en plein écran',
+        disk: 'Disquette', diskShort: 'Disq.', diskTitle: 'Insérer une disquette dans le lecteur A',
+        reset: 'Reset', resetShort: 'Reset', confirm: 'Confirmer ?', confirmShort: 'Conf. ?',
+        resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
+        sound: 'Son', soundShort: 'Son', muted: 'Son coupé', mutedShort: 'Muet',
+        soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
+        full: 'Plein écran', fullShort: 'Écran', fullTitle: 'Passer en plein écran',
         resetDone: 'CPC réinitialisé', resetAsk: 'Cliquez à nouveau pour réinitialiser',
         diskIn: 'Disquette A : '
     };
 
     var diskBtn     = document.getElementById('play-insert-disk');
     var resetBtn    = document.getElementById('play-reset');
-    var resetLabel  = document.getElementById('play-reset-label');
     var soundBtn    = document.getElementById('play-sound');
-    var soundLabel  = document.getElementById('play-sound-label');
     var fullBtn     = document.getElementById('play-fullscreen');
     var driveInput  = document.getElementById('drivea-input');
     var stageEl     = document.getElementById('emulator-area');
 
+    /**
+     * Écrit le libellé d'une commande : version complète et version courte
+     * (affichée sous 520 px par la feuille de style).
+     * @param {HTMLElement} btn
+     * @param {string} full
+     * @param {string} [short]
+     */
+    function setLabel(btn, full, short) {
+        if (!btn) return;
+        var long  = btn.querySelector('.play-label-full');
+        var brief = btn.querySelector('.play-label-short');
+        if (long)  long.textContent  = full;
+        if (brief) brief.textContent = short || full;
+    }
+
     /** Applique les libellés et les titres dans la langue de la page. */
     function applyTexts() {
-        if (diskBtn)  { diskBtn.setAttribute('title', S.diskTitle); diskBtn.querySelector('.play-btn-label').textContent = S.disk; }
-        if (resetBtn) { resetBtn.setAttribute('title', S.resetTitle); if (resetLabel) resetLabel.textContent = S.reset; }
-        if (soundBtn) { soundBtn.setAttribute('title', S.soundTitle); if (soundLabel) soundLabel.textContent = S.sound; }
-        if (fullBtn)  { fullBtn.setAttribute('title', S.fullTitle); fullBtn.querySelector('.play-btn-label').textContent = S.full; }
+        if (diskBtn)  { diskBtn.setAttribute('title', S.diskTitle); setLabel(diskBtn, S.disk, S.diskShort); }
+        if (resetBtn) { resetBtn.setAttribute('title', S.resetTitle); setLabel(resetBtn, S.reset, S.resetShort); }
+        if (soundBtn) { soundBtn.setAttribute('title', S.soundTitle); setLabel(soundBtn, S.sound, S.soundShort); }
+        if (fullBtn)  { fullBtn.setAttribute('title', S.fullTitle); setLabel(fullBtn, S.full, S.fullShort); }
     }
     applyTexts();
 
@@ -284,7 +306,7 @@
         longFired = true;
         clearTimeout(armTimer);
         if (resetBtn) resetBtn.classList.remove('is-armed');
-        if (resetLabel) resetLabel.textContent = S.reset;
+        setLabel(resetBtn, S.reset, S.resetShort);
         if (typeof Emulator_Core !== 'undefined' && typeof Emulator_Core.hardReset === 'function') {
             Emulator_Core.hardReset();
             toast(S.resetDone);
@@ -297,13 +319,13 @@
             if (armed) { doReset(); return; }
             armed = true;
             resetBtn.classList.add('is-armed');
-            if (resetLabel) resetLabel.textContent = S.confirm;
+            setLabel(resetBtn, S.confirm, S.confirmShort);
             toast(S.resetAsk);
             clearTimeout(armTimer);
             armTimer = setTimeout(function () {
                 armed = false;
                 resetBtn.classList.remove('is-armed');
-                if (resetLabel) resetLabel.textContent = S.reset;
+                setLabel(resetBtn, S.reset, S.resetShort);
             }, 2600);
         });
 
@@ -339,7 +361,7 @@
             soundBtn.classList.toggle('is-muted', muted);
             soundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
             soundBtn.setAttribute('title', muted ? S.soundOnTitle : S.soundTitle);
-            if (soundLabel) soundLabel.textContent = muted ? S.muted : S.sound;
+            setLabel(soundBtn, muted ? S.muted : S.sound, muted ? S.mutedShort : S.soundShort);
         });
     }
 
