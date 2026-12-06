@@ -69,7 +69,8 @@ Notes d'intégration :
   clic dans l'iframe ; rien à coder.
 - **Contrôles** : la barre propose disquette, reset, son et plein écran. Le reset demande
   un second clic (ou un appui long) et confirme par un message court. L'iframe doit porter
-  `allow="autoplay; fullscreen"` pour que le bouton plein écran fonctionne.
+  `allow="autoplay; fullscreen"` pour que le bouton plein écran fonctionne. À défaut,
+  un plein écran de secours remplit quand même toute la fenêtre (Échap pour en sortir).
 - **Clavier** : il suit le clic dans l'encart. Les flèches et la barre d'espace sont capturées
   par l'émulateur dès que l'encart a le focus.
 

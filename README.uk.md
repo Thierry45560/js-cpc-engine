@@ -69,7 +69,8 @@ Integration notes:
   iframe; nothing to code.
 - **Controls**: the bar offers disk, reset, sound and full screen. Reset needs a second click
   (or a long press) and confirms with a short message. The iframe needs
-  `allow="autoplay; fullscreen"` for the full-screen button to work.
+  `allow="autoplay; fullscreen"` for the full-screen button to work. Without it, a
+  fallback full screen still fills the whole window (Escape to leave).
 - **Keyboard**: it follows the click in the embed. Arrow keys and space are captured by the
   emulator as soon as the embed has focus.
 
