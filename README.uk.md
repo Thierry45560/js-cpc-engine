@@ -58,7 +58,7 @@ their own disk or type a program.
 | `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Emulated machine. Default: CPC 6128. |
 | `width` | 200 to 1600 (default `640`) | Screen width in pixels; the height follows the CPC ratio. |
 | `crop` | `1` | Crops to the active CPC area, without overscan (640/400 ratio). |
-| `ui` | `0` · `1` | Text-only control bar at the top of the screen (disk, reset, sound, full screen), overlaid on the picture so it adds no height. Revealed on hover, focus and tap; `0` removes it for a bare screen. Default: shown. |
+| `ui` | `0` · `1` | Text-only control bar at the top of the screen (disk, reset, sound, full screen), overlaid on the picture so it adds no height. Revealed on hover over the top of the screen, on focus and on tap; `0` removes it for a bare screen. Default: shown. |
 | `lang` | `fr`, `en`, `es` | Language of the "Click to play" hint. |
 
 Integration notes:
