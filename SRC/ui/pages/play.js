@@ -159,4 +159,207 @@
 
     if (canvas) canvas.addEventListener('click', focusPlayer);
 
+    /* ─────────────────────────────────────────────────────────────
+       BARRE DE CONTRÔLES — ?ui=0 pour l'écran nu
+       Disquette, reset protégé, son, plein écran. La barre apparaît au
+       mouvement de la souris, au focus clavier et au tap, puis s'efface.
+       ───────────────────────────────────────────────────────────── */
+
+    var SHOW_UI = params.get('ui') !== '0';
+    var bar     = document.getElementById('play-controls');
+    var toastEl = document.getElementById('play-toast');
+
+    if (!bar) return;
+    if (!SHOW_UI) {
+        bar.parentNode.removeChild(bar);
+        if (toastEl && toastEl.parentNode) toastEl.parentNode.removeChild(toastEl);
+        return;
+    }
+
+    var S = {
+        fr: {
+            disk: 'Disquette', diskTitle: 'Insérer une disquette dans le lecteur A',
+            reset: 'Reset', confirm: 'Confirmer ?', resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
+            sound: 'Son', muted: 'Son coupé', soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
+            full: 'Plein écran', fullTitle: 'Passer en plein écran',
+            resetDone: 'CPC réinitialisé', resetAsk: 'Cliquez à nouveau pour réinitialiser',
+            diskIn: 'Disquette A : '
+        },
+        en: {
+            disk: 'Disk', diskTitle: 'Insert a disk in drive A',
+            reset: 'Reset', confirm: 'Confirm?', resetTitle: 'Reset the CPC (double-click or long press)',
+            sound: 'Sound', muted: 'Muted', soundTitle: 'Mute', soundOnTitle: 'Unmute',
+            full: 'Full screen', fullTitle: 'Enter full screen',
+            resetDone: 'CPC reset', resetAsk: 'Click again to reset',
+            diskIn: 'Drive A: '
+        },
+        es: {
+            disk: 'Disquete', diskTitle: 'Insertar un disquete en la unidad A',
+            reset: 'Reset', confirm: '¿Confirmar?', resetTitle: 'Reiniciar el CPC (doble clic o pulsación larga)',
+            sound: 'Sonido', muted: 'Sin sonido', soundTitle: 'Silenciar', soundOnTitle: 'Activar el sonido',
+            full: 'Pantalla completa', fullTitle: 'Pantalla completa',
+            resetDone: 'CPC reiniciado', resetAsk: 'Haz clic otra vez para reiniciar',
+            diskIn: 'Unidad A: '
+        }
+    }[lang] || null;
+
+    if (!S) S = {
+        disk: 'Disquette', diskTitle: 'Insérer une disquette dans le lecteur A',
+        reset: 'Reset', confirm: 'Confirmer ?', resetTitle: 'Réinitialiser le CPC (double-clic ou appui long)',
+        sound: 'Son', muted: 'Son coupé', soundTitle: 'Couper le son', soundOnTitle: 'Rétablir le son',
+        full: 'Plein écran', fullTitle: 'Passer en plein écran',
+        resetDone: 'CPC réinitialisé', resetAsk: 'Cliquez à nouveau pour réinitialiser',
+        diskIn: 'Disquette A : '
+    };
+
+    var diskBtn     = document.getElementById('play-insert-disk');
+    var resetBtn    = document.getElementById('play-reset');
+    var resetLabel  = document.getElementById('play-reset-label');
+    var soundBtn    = document.getElementById('play-sound');
+    var soundLabel  = document.getElementById('play-sound-label');
+    var fullBtn     = document.getElementById('play-fullscreen');
+    var driveInput  = document.getElementById('drivea-input');
+    var stageEl     = document.getElementById('emulator-area');
+
+    /** Applique les libellés et les titres dans la langue de la page. */
+    function applyTexts() {
+        if (diskBtn)  { diskBtn.setAttribute('title', S.diskTitle); diskBtn.querySelector('.play-btn-label').textContent = S.disk; }
+        if (resetBtn) { resetBtn.setAttribute('title', S.resetTitle); if (resetLabel) resetLabel.textContent = S.reset; }
+        if (soundBtn) { soundBtn.setAttribute('title', S.soundTitle); if (soundLabel) soundLabel.textContent = S.sound; }
+        if (fullBtn)  { fullBtn.setAttribute('title', S.fullTitle); fullBtn.querySelector('.play-btn-label').textContent = S.full; }
+    }
+    applyTexts();
+
+    /* ── Message court au-dessus de la barre ─────────────────── */
+    var toastTimer = null;
+    function toast(message) {
+        if (!toastEl) return;
+        toastEl.textContent = message;
+        toastEl.classList.add('is-visible');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toastEl.classList.remove('is-visible'); }, 2400);
+    }
+
+    /* ── Apparition / effacement de la barre ──────────────────── */
+    var hideTimer = null;
+    function showBar() {
+        bar.classList.add('is-visible');
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(function () {
+            // Ne pas escamoter la barre sous le curseur ou le focus clavier.
+            if (!bar.matches(':hover') && !bar.contains(document.activeElement)) {
+                bar.classList.remove('is-visible');
+            }
+        }, 2600);
+    }
+
+    document.addEventListener('pointermove', showBar, { passive: true });
+    document.addEventListener('pointerdown', showBar, { passive: true });
+    document.addEventListener('focusin', function (e) {
+        if (bar.contains(e.target)) { clearTimeout(hideTimer); bar.classList.add('is-visible'); }
+    });
+    document.documentElement.addEventListener('pointerleave', function () {
+        clearTimeout(hideTimer);
+        if (!bar.contains(document.activeElement)) bar.classList.remove('is-visible');
+    });
+
+    /* ── Disquette : ouvre le sélecteur du lecteur A ──────────── */
+    if (diskBtn) {
+        diskBtn.addEventListener('click', function () {
+            if (driveInput) driveInput.click();
+        });
+    }
+    if (driveInput) {
+        driveInput.addEventListener('change', function () {
+            var file = driveInput.files && driveInput.files[0];
+            if (file) toast(S.diskIn + file.name);
+        });
+    }
+
+    /* ── Reset protégé : double-clic ou appui long (650 ms) ───── */
+    var armed = false, armTimer = null, pressTimer = null, longFired = false;
+
+    function doReset() {
+        armed = false;
+        longFired = true;
+        clearTimeout(armTimer);
+        if (resetBtn) resetBtn.classList.remove('is-armed');
+        if (resetLabel) resetLabel.textContent = S.reset;
+        if (typeof Emulator_Core !== 'undefined' && typeof Emulator_Core.hardReset === 'function') {
+            Emulator_Core.hardReset();
+            toast(S.resetDone);
+        }
+    }
+
+    if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+            if (longFired) { longFired = false; return; }   // appui long déjà traité
+            if (armed) { doReset(); return; }
+            armed = true;
+            resetBtn.classList.add('is-armed');
+            if (resetLabel) resetLabel.textContent = S.confirm;
+            toast(S.resetAsk);
+            clearTimeout(armTimer);
+            armTimer = setTimeout(function () {
+                armed = false;
+                resetBtn.classList.remove('is-armed');
+                if (resetLabel) resetLabel.textContent = S.reset;
+            }, 2600);
+        });
+
+        resetBtn.addEventListener('pointerdown', function () {
+            longFired = false;
+            clearTimeout(pressTimer);
+            pressTimer = setTimeout(doReset, 650);
+        });
+        ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (type) {
+            resetBtn.addEventListener(type, function () { clearTimeout(pressTimer); });
+        });
+    }
+
+    /* ── Son : coupure / rétablissement du volume courant ─────── */
+    var muted = false, lastVolume = 75;
+
+    if (soundBtn) {
+        soundBtn.addEventListener('click', function () {
+            if (typeof Audio_Output !== 'undefined' && typeof Audio_Output.Resume === 'function') {
+                try { Audio_Output.Resume(); } catch (e) { /* silencieux */ }
+            }
+            muted = !muted;
+            if (typeof Config_Manager !== 'undefined' && typeof Config_Manager.setVolume === 'function') {
+                if (muted) {
+                    var slider = document.getElementById('sound-volume');
+                    var current = slider ? parseInt(slider.value, 10) : 75;
+                    lastVolume = (isFinite(current) && current > 0) ? current : 75;
+                    Config_Manager.setVolume(0);
+                } else {
+                    Config_Manager.setVolume(lastVolume);
+                }
+            }
+            soundBtn.classList.toggle('is-muted', muted);
+            soundBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
+            soundBtn.setAttribute('title', muted ? S.soundOnTitle : S.soundTitle);
+            if (soundLabel) soundLabel.textContent = muted ? S.muted : S.sound;
+        });
+    }
+
+    /* ── Plein écran (nécessite allow="fullscreen" dans l'iframe) ── */
+    if (fullBtn) {
+        fullBtn.addEventListener('click', function () {
+            var target = stageEl || document.documentElement;
+            if (document.fullscreenElement || document.webkitFullscreenElement) {
+                if (document.exitFullscreen) document.exitFullscreen();
+                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+                return;
+            }
+            var request = target.requestFullscreen || target.webkitRequestFullscreen;
+            if (request) {
+                try {
+                    var res = request.call(target);
+                    if (res && typeof res.catch === 'function') res.catch(function () {});
+                } catch (e) { /* iframe sans allow="fullscreen" */ }
+            }
+        });
+    }
+
 }());

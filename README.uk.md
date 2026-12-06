@@ -43,7 +43,8 @@ two ready-to-copy snippets — an **iframe embed** and a **floating-window butto
   style="border:0;display:block;max-width:100%;height:auto;aspect-ratio:783/544"
   title="JS-CPC — Amstrad CPC emulator"
   loading="lazy"
-  allow="autoplay"></iframe>
+  allow="autoplay; fullscreen"
+  allowfullscreen></iframe>
 ```
 
 Without `game`, the iframe boots the BASIC of the selected model: the visitor can then load
@@ -57,6 +58,7 @@ their own disk or type a program.
 | `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Emulated machine. Default: CPC 6128. |
 | `width` | 200 to 1600 (default `640`) | Screen width in pixels; the height follows the CPC ratio. |
 | `crop` | `1` | Crops to the active CPC area, without overscan (640/400 ratio). |
+| `ui` | `0` · `1` | Translucent control bar (disk, reset, sound, full screen), revealed on hover, focus and tap. `0` removes it for a bare screen. Default: shown. |
 | `lang` | `fr`, `en`, `es` | Language of the "Click to play" hint. |
 
 Integration notes:
@@ -65,6 +67,9 @@ Integration notes:
   `Access-Control-Allow-Origin`. Host the `.dsk` on the same domain to avoid any setup.
 - **Sound**: browsers block audio before a gesture. Sound starts on the first click inside the
   iframe; nothing to code.
+- **Controls**: the bar offers disk, reset, sound and full screen. Reset needs a second click
+  (or a long press) and confirms with a short message. The iframe needs
+  `allow="autoplay; fullscreen"` for the full-screen button to work.
 - **Keyboard**: it follows the click in the embed. Arrow keys and space are captured by the
   emulator as soon as the embed has focus.
 

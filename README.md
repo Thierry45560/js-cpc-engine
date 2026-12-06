@@ -43,7 +43,8 @@ et deux extraits prêts à copier — un **encart iframe** et un **bouton « fen
   style="border:0;display:block;max-width:100%;height:auto;aspect-ratio:783/544"
   title="JS-CPC — émulateur Amstrad CPC"
   loading="lazy"
-  allow="autoplay"></iframe>
+  allow="autoplay; fullscreen"
+  allowfullscreen></iframe>
 ```
 
 Sans `game`, l'iframe démarre sur le BASIC du modèle choisi : le visiteur peut alors
@@ -57,6 +58,7 @@ charger sa propre disquette ou taper son programme.
 | `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Machine émulée. Par défaut : CPC 6128. |
 | `width` | 200 à 1600 (défaut `640`) | Largeur de l'écran en pixels ; la hauteur suit le ratio CPC. |
 | `crop` | `1` | Recadre sur la zone active du CPC, sans overscan (ratio 640/400). |
+| `ui` | `0` · `1` | Barre de contrôles translucide (disquette, reset, son, plein écran), révélée au survol, au focus et au tap. `0` la retire pour un écran nu. Défaut : affichée. |
 | `lang` | `fr`, `en`, `es` | Langue de l'indication « Cliquez pour jouer ». |
 
 Notes d'intégration :
@@ -65,6 +67,9 @@ Notes d'intégration :
   `Access-Control-Allow-Origin`. Hébergez le `.dsk` sur le même domaine pour éviter tout réglage.
 - **Son** : les navigateurs bloquent l'audio avant une interaction. Le son démarre au premier
   clic dans l'iframe ; rien à coder.
+- **Contrôles** : la barre propose disquette, reset, son et plein écran. Le reset demande
+  un second clic (ou un appui long) et confirme par un message court. L'iframe doit porter
+  `allow="autoplay; fullscreen"` pour que le bouton plein écran fonctionne.
 - **Clavier** : il suit le clic dans l'encart. Les flèches et la barre d'espace sont capturées
   par l'émulateur dès que l'encart a le focus.
 
