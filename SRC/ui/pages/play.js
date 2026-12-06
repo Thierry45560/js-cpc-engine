@@ -230,7 +230,8 @@
 
     /**
      * Écrit le libellé d'une commande : version complète et version courte
-     * (affichée sous 520 px par la feuille de style).
+     * (affichée sous 520 px par la feuille de style). Tolère un balisage
+     * plus ancien (page en cache) : aucun accès direct sur un élément absent.
      * @param {HTMLElement} btn
      * @param {string} full
      * @param {string} [short]
@@ -262,25 +263,38 @@
         toastTimer = setTimeout(function () { toastEl.classList.remove('is-visible'); }, 2400);
     }
 
-    /* ── Apparition / effacement de la barre ──────────────────── */
+    /* ── Apparition / effacement du bandeau ─────────────────────
+       Discret : seule la bande supérieure de l'écran (HOT_ZONE px) le
+       révèle ; le reste de la surface reste intact. */
+    var HOT_ZONE = 44;
     var hideTimer = null;
+
+    /** @param {number} y position verticale du pointeur, en pixels */
+    function inHotZone(y) { return y >= 0 && y <= HOT_ZONE; }
+
     function showBar() {
         bar.classList.add('is-visible');
         clearTimeout(hideTimer);
         hideTimer = setTimeout(function () {
-            // Ne pas escamoter la barre sous le curseur ou le focus clavier.
+            // Ne pas escamoter le bandeau sous le curseur ou le focus clavier.
             if (!bar.matches(':hover') && !bar.contains(document.activeElement)) {
                 bar.classList.remove('is-visible');
             }
         }, 2600);
     }
 
-    document.addEventListener('pointermove', showBar, { passive: true });
-    document.addEventListener('pointerdown', showBar, { passive: true });
+    document.addEventListener('pointermove', function (e) {
+        if (inHotZone(e.clientY) || bar.contains(e.target)) showBar();
+    }, { passive: true });
+    document.addEventListener('pointerdown', function (e) {
+        if (inHotZone(e.clientY) || bar.contains(e.target)) showBar();
+    }, { passive: true });
     document.addEventListener('focusin', function (e) {
         if (bar.contains(e.target)) { clearTimeout(hideTimer); bar.classList.add('is-visible'); }
     });
-    document.documentElement.addEventListener('pointerleave', function () {
+    document.documentElement.addEventListener('pointerleave', function (e) {
+        // Un tap tactile émet aussi un pointerleave : ne réagir qu'à la souris.
+        if (e.pointerType && e.pointerType !== 'mouse') return;
         clearTimeout(hideTimer);
         if (!bar.contains(document.activeElement)) bar.classList.remove('is-visible');
     });

@@ -58,7 +58,7 @@ charger sa propre disquette ou taper son programme.
 | `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Machine émulée. Par défaut : CPC 6128. |
 | `width` | 200 à 1600 (défaut `640`) | Largeur de l'écran en pixels ; la hauteur suit le ratio CPC. |
 | `crop` | `1` | Recadre sur la zone active du CPC, sans overscan (ratio 640/400). |
-| `ui` | `0` · `1` | Bandeau de contrôles en texte, en haut de l'écran (disquette, reset, son, plein écran), superposé à l'image : il n'ajoute aucune hauteur. Révélé au survol, au focus et au tap ; `0` le retire pour un écran nu. Défaut : affiché. |
+| `ui` | `0` · `1` | Bandeau de contrôles en texte, en haut de l'écran (disquette, reset, son, plein écran), superposé à l'image : il n'ajoute aucune hauteur. Révélé au survol du haut de l'écran, au focus et au tap ; `0` le retire pour un écran nu. Défaut : affiché. |
 | `lang` | `fr`, `en`, `es` | Langue de l'indication « Cliquez pour jouer ». |
 
 Notes d'intégration :
