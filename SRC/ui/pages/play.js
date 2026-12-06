@@ -69,9 +69,15 @@
     }
 
     /** Le plein écran doit remplir l'écran, pas rester une vignette à la
-        largeur demandée par ?width. */
+        largeur demandée par ?width. Couvre aussi le plein écran de secours
+        (classe is-pseudo-fullscreen, iframe sans allow="fullscreen"). */
+    function fullscreenBox() {
+        return document.fullscreenElement || document.webkitFullscreenElement ||
+               document.querySelector('.play-emulator.is-pseudo-fullscreen');
+    }
+
     function isFullscreen() {
-        return !!(document.fullscreenElement || document.webkitFullscreenElement);
+        return !!fullscreenBox();
     }
 
     function layout() {
@@ -79,6 +85,15 @@
         var full       = isFullscreen();
         var availW     = window.innerWidth  || width;
         var availH     = window.innerHeight || Math.round(width * RATIO);
+        // À l'entrée en plein écran, la taille de la fenêtre peut encore être
+        // l'ancienne : la boîte plein écran, elle, est déjà à la bonne taille.
+        if (full) {
+            var box = fullscreenBox();
+            if (box && box.clientWidth && box.clientHeight) {
+                availW = box.clientWidth;
+                availH = box.clientHeight;
+            }
+        }
         var rect       = (CROP && typeof Video_Hardware !== 'undefined')
                          ? Video_Hardware.activeRect : null;
 
@@ -149,9 +164,17 @@
     layout();
     window.addEventListener('resize', layout);
     window.addEventListener('orientationchange', layout);
-    // Entrée / sortie du plein écran : recalcul immédiat de l'échelle.
+    // Entrée / sortie du plein écran : recalcul immédiat, puis après la
+    // republication de la taille par le navigateur (délai variable).
+    var fsChanges = 0;
+    function relayoutFullscreen() {
+        layout();
+        requestAnimationFrame(layout);
+        setTimeout(layout, 200);
+        setTimeout(layout, 500);
+    }
     ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (ev) {
-        document.addEventListener(ev, layout);
+        document.addEventListener(ev, function () { fsChanges++; relayoutFullscreen(); });
     });
     // La zone active est publiée par l'émulateur après le démarrage : on la
     // suit sans repeindre à chaque frame (le recadrage est stable par jeu).
@@ -414,21 +437,51 @@
         });
     }
 
-    /* ── Plein écran (nécessite allow="fullscreen" dans l'iframe) ── */
+    /* ── Plein écran (nécessite allow="fullscreen" dans l'iframe) ──
+       Si le navigateur refuse (iframe sans autorisation), on bascule en
+       plein écran de secours : la zone émulateur prend toute la fenêtre. */
+    var pseudoFull = false;
+
+    function setPseudoFullscreen(on) {
+        pseudoFull = on;
+        if (stageEl) stageEl.classList.toggle('is-pseudo-fullscreen', on);
+        document.documentElement.style.overflow = on ? 'hidden' : '';
+        relayoutFullscreen();
+        // Le bandeau reste accessible pour ressortir (surtout au doigt).
+        if (on) showBar();
+    }
+
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && pseudoFull) setPseudoFullscreen(false);
+    });
+
     if (fullBtn) {
         fullBtn.addEventListener('click', function () {
-            var target = stageEl || document.documentElement;
             if (document.fullscreenElement || document.webkitFullscreenElement) {
                 if (document.exitFullscreen) document.exitFullscreen();
                 else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
                 return;
             }
+            if (pseudoFull) { setPseudoFullscreen(false); return; }
+
+            var target = stageEl || document.documentElement;
             var request = target.requestFullscreen || target.webkitRequestFullscreen;
-            if (request) {
-                try {
-                    var res = request.call(target);
-                    if (res && typeof res.catch === 'function') res.catch(function () {});
-                } catch (e) { /* iframe sans allow="fullscreen" */ }
+            if (!request) { setPseudoFullscreen(true); return; }
+
+            function fallback() { if (!pseudoFull) setPseudoFullscreen(true); }
+            var seen = fsChanges;
+            try {
+                var res = request.call(target);
+                if (res && typeof res.catch === 'function') res.catch(fallback);
+                setTimeout(function () { if (isFullscreen()) showBar(); }, 500);
+                // Certains environnements ignorent la demande sans erreur :
+                // si aucune transition n'a eu lieu, on affiche le secours.
+                setTimeout(function () {
+                    if (fsChanges === seen && !document.fullscreenElement &&
+                        !document.webkitFullscreenElement) fallback();
+                }, 700);
+            } catch (e) {
+                fallback();
             }
         });
     }

@@ -69,7 +69,8 @@ Notas de integración:
   con el primer clic dentro del iframe; no hay nada que programar.
 - **Controles**: la barra ofrece disquete, reset, sonido y pantalla completa. El reset pide un
   segundo clic (o una pulsación larga) y confirma con un mensaje corto. El iframe debe llevar
-  `allow="autoplay; fullscreen"` para que funcione el botón de pantalla completa.
+  `allow="autoplay; fullscreen"` para que funcione el botón de pantalla completa. Si
+  falta, una pantalla completa de reserva llena igualmente toda la ventana (Escape para salir).
 - **Teclado**: sigue el clic en el iframe. Las flechas y la barra espaciadora los captura el
   emulador en cuanto el iframe tiene el foco.
 
