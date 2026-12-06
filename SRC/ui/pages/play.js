@@ -68,8 +68,15 @@
         window.dispatchEvent(new Event('resize'));
     }
 
+    /** Le plein écran doit remplir l'écran, pas rester une vignette à la
+        largeur demandée par ?width. */
+    function isFullscreen() {
+        return !!(document.fullscreenElement || document.webkitFullscreenElement);
+    }
+
     function layout() {
         if (!canvas) return;
+        var full       = isFullscreen();
         var availW     = window.innerWidth  || width;
         var availH     = window.innerHeight || Math.round(width * RATIO);
         var rect       = (CROP && typeof Video_Hardware !== 'undefined')
@@ -88,7 +95,9 @@
             var nominalH = rect.w * (400 / 640);
             var boxH     = (activeH > nominalH || nominalH - activeH > 16)
                            ? activeH : nominalH;
-            var scale = Math.min(width / rect.w, availW / rect.w, availH / boxH);
+            // Hors plein écran : la largeur demandée reste la limite.
+            var scale = Math.min(full ? Infinity : width / rect.w,
+                                 availW / rect.w, availH / boxH);
 
             if (isFinite(scale) && scale > 0) {
                 // Positionnement en ligne : le recadrage doit fonctionner même
@@ -129,7 +138,8 @@
         canvas.style.top    = '';
 
         var baseHeight = Math.round(width * RATIO);
-        var scale      = Math.min(1, availW / width, availH / baseHeight);
+        // Hors plein écran : jamais plus grand que ?width (défaut 640).
+        var scale      = Math.min(full ? Infinity : 1, availW / width, availH / baseHeight);
 
         canvas.style.width  = Math.max(1, Math.round(width * scale)) + 'px';
         canvas.style.height = Math.max(1, Math.round(baseHeight * scale)) + 'px';
@@ -139,6 +149,10 @@
     layout();
     window.addEventListener('resize', layout);
     window.addEventListener('orientationchange', layout);
+    // Entrée / sortie du plein écran : recalcul immédiat de l'échelle.
+    ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (ev) {
+        document.addEventListener(ev, layout);
+    });
     // La zone active est publiée par l'émulateur après le démarrage : on la
     // suit sans repeindre à chaque frame (le recadrage est stable par jeu).
     if (CROP) setInterval(layout, 500);
@@ -171,6 +185,27 @@
     var toastEl = document.getElementById('play-toast');
 
     if (!bar) return;
+
+    /* Géométrie imposée par le script : le bandeau reste superposé en haut de
+       la fenêtre, même si la page ou la feuille de styles vient du cache. */
+    bar.style.position = 'fixed';
+    bar.style.top = '0';
+    bar.style.left = '0';
+    bar.style.right = '0';
+    bar.style.bottom = 'auto';
+    bar.style.zIndex = '25';
+    bar.style.display = 'flex';
+    bar.style.alignItems = 'center';
+    bar.style.justifyContent = 'center';
+
+    if (toastEl) {
+        toastEl.style.position = 'fixed';
+        toastEl.style.top = '38px';
+        toastEl.style.left = '50%';
+        toastEl.style.bottom = 'auto';
+        toastEl.style.zIndex = '31';
+        toastEl.style.transform = 'translateX(-50%)';
+    }
     if (!SHOW_UI) {
         bar.parentNode.removeChild(bar);
         if (toastEl && toastEl.parentNode) toastEl.parentNode.removeChild(toastEl);
