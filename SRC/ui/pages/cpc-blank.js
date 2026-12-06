@@ -241,6 +241,19 @@ Emulator_Core.updateFps = function () {
         // parallel port.
         if (typeof VirtualPrinter !== 'undefined') VirtualPrinter.init();
 
+        // -- Video filter --------------------------------------------
+        // Filters run in the WebGPU shader: Emulator_Setup.js enables the
+        // selector (and applies its default) only once that renderer is up.
+        var filterSelect = document.getElementById('btn-filter');
+        if (filterSelect) {
+            filterSelect.addEventListener('change', function () {
+                var gpu = window._cpcGpuRenderer;
+                if (gpu && typeof gpu.setFilter === 'function') {
+                    gpu.setFilter(parseFloat(this.value));
+                }
+            });
+        }
+
         /* -- JSZip check -------------------------------------------- */
         if (typeof JSZip === 'undefined') {
             console.warn('⚠️ JSZip not available — ZIP files will not be supported');

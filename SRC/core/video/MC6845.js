@@ -569,11 +569,20 @@ const CRTC_Type0 = {
     },
 
     /**
-     * Asserts HSync if hcc reaches R2, HSync is not already active, and the
+     * Asserts HSync if hcc reaches R2 + 1, HSync is not already active, and the
      * programmed width (R3 bits 3–0) is non-zero (width 0 disables HSync).
+     *
+     * Type 0 needs its HSYNC one character clock later than Types 1/2/3 here.
+     * The Gate Array counts its 52-line raster interrupt on this pulse's falling
+     * edge, so the offset moves that interrupt by one character as well: with
+     * the pulse starting at R2, Circles' own auto-detected setting for CRTC 0
+     * (algorithm 0, exact timing, tolerant HSYNC) receives its interrupt one
+     * character early and the frame collapses — the demo then needs its "T+1"
+     * option. Starting one character later makes the demo run with its default
+     * setting; the pulse width itself is unchanged.
      */
     checkHsync() {
-        if (this.hcc_counter === this.registers[2] && !this.hsyncActive && (this.registers[3] & 15) !== 0) {
+        if (this.hcc_counter === ((this.registers[2] + 1) & 255) && !this.hsyncActive && (this.registers[3] & 15) !== 0) {
             this.hsyncActive  = true;
             this.hsyncCounter = 0;
         }
@@ -727,7 +736,7 @@ const CRTC_Type1 = {
     },
 
     /**
-     * Increments the HSync width counter; deasserts HSync when it reaches R3 (full 8 bits).
+     * Increments HSync width counter; deasserts HSync when it reaches R3 (full 8 bits).
      */
     updateHsync() {
         if (this.hsyncActive) {

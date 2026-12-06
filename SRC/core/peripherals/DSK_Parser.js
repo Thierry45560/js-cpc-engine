@@ -198,7 +198,8 @@ const DSK_Parser = {
      *
      * Each 32-byte directory entry contains an 8.3 filename.
      * Only entries with extent = 0 and a non-empty name are returned
-     * (to avoid duplicate entries for multi-extent files).
+     * (to avoid duplicate entries for multi-extent files). Entries whose
+     * name contains DEL (0x7F), often used as "CATALOG art", are hidden.
      *
      * @param {Object} dsk - Disk descriptor returned by {@link DSK_Parser.parseFile}.
      * @returns {{name:string, type:string}[]} List of file entries on the disk.
@@ -228,17 +229,25 @@ const DSK_Parser = {
                         if (user > 15) continue;
                         if ((data[i + 10] & 0x80) !== 0) continue;
 
-                        let name = "";
+                        // DEL (0x7F) is used by some programs as "CATALOG art",
+                        // which garbles the listing. Bit 7 is ignored, as on the
+                        // real hardware: some disks set it in normal file names.
+                        let name = "", ext = "", visible = true;
                         for (let j = 1; j <= 8; j++) {
                             const c = data[i + j] & 0x7F;
-                            if (c > 32) name += String.fromCharCode(c);
+                            // DEL is used by "CATALOG art"; other low bytes are
+                            // padding (some protected disks use them in real names).
+                            if (c === 0x7F) { visible = false; break; }
+                            if (c > 0x20) name += String.fromCharCode(c);
                         }
+                        if (!visible) continue;
 
-                        let ext = "";
                         for (let j = 9; j <= 11; j++) {
-                            const c = data[i + j] & 0x7F;
-                            if (c > 32) ext += String.fromCharCode(c);
+                            const c = data[i + j] & 0x7F; // bit 7 = attribute flag
+                            if (c === 0x7F) { visible = false; break; }
+                            if (c > 0x20) ext += String.fromCharCode(c);
                         }
+                        if (!visible) continue;
 
                         const fullName = name + "." + ext;
                         const extent   = data[i + 12];

@@ -507,7 +507,12 @@ const UI_Manager = {
      */
     bindSnapshotSelector() {
         const selecteur = document.querySelector("#snapshot");
-        if (selecteur) selecteur.value = "none";
+        // A machine requested through ?cpctype= (embed/play pages) must survive
+        // this reset: AppMain.loadInitialRoms() reads the selector afterwards.
+        const wanted  = window._cpcTypeMachine;
+        const hasWanted = !!(selecteur && wanted && Array.prototype.some.call(
+            selecteur.options, (option) => option.value === wanted));
+        if (selecteur) selecteur.value = hasWanted ? wanted : "none";
         const debug = document.querySelector("#checkbox-debugger");
         if (debug) debug.checked = false;
 
@@ -524,13 +529,15 @@ const UI_Manager = {
             const getFilesForMachine = (machineVal) => {
                 const p = `${ROM_PATH}${lang}/`;
                 if (machineVal === "boot_6128plus" || machineVal === "boot_464plus") {
-                    return [`${ROM_PATH}CPC_PLUS.CPR`];
+                    return [typeof getSystemCartPath === "function"
+                        ? getSystemCartPath(lang) : `${ROM_PATH}english/CPC_PLUS.CPR`];
                 }
                 switch (machineVal) {
                     case "boot_cpc464":   return [`${p}464.ROM`,  `${p}BASIC1-0.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
                     case "boot_cpc664":   return [`${p}664.ROM`,  `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
                     case "boot_cpc6128":  return [`${p}6128.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
-                    case "boot_6128plus": return [`${p}6128P.ROM`,`${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.7.ROM`];
+                    // 6128P.ROM has no per-language copy: it lives at the ROM root.
+                    case "boot_6128plus": return [`${ROM_PATH}6128P.ROM`,`${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.7.ROM`];
                     default:              return [];
                 }
             };
@@ -688,7 +695,10 @@ const UI_Manager = {
         setCookie("crtc",     radio("crtc"),     365);
         setCookie("floppy",   coche("#floppy-option"), 365);
         setCookie("tape",     coche("#tape-option"),   365);
-        setCookie("ram",      coche("#ram-option"),    365);
+        // The two expansions are exclusive: "ram" means the 512 KB option only.
+        const ramKB = coche("#ram4-option") ? 4096 : (coche("#ram-option") ? 512 : 0);
+        setCookie("ram",      ramKB === 512,  365);
+        setCookie("ram4",     ramKB === 4096, 365);
         setCookie("sound",    Config_Manager.soundEnabled, 365);
     },
 
@@ -733,9 +743,12 @@ const UI_Manager = {
         const floppy = document.querySelector("#floppy-option");
         const tape   = document.querySelector("#tape-option");
         const ram    = document.querySelector("#ram-option");
+        const ram4   = document.querySelector("#ram4-option");
         if (floppy) floppy.checked = getCookie("floppy") === "true";
         if (tape)   tape.checked   = getCookie("tape")   === "true";
         if (ram)    ram.checked    = getCookie("ram")    === "true";
+        if (ram4)   ram4.checked   = getCookie("ram4")   === "true";
+        if (ram4?.checked && ram) ram.checked = false;
     },
 
     /**
@@ -744,7 +757,7 @@ const UI_Manager = {
      *
      * @returns {{ brand: string, firmware: string, monitor: string,
      *             audio: string, crtcType: string, floppyB: boolean,
-     *             tape: boolean, ram: boolean }} Current UI configuration.
+     *             tape: boolean, ram: boolean, ram4: boolean }} Current UI configuration.
      */
     readConfigFromUI() {
         const radio = (name) => document.querySelector(`input[type=radio][name=${name}]:checked`)?.value;
@@ -758,6 +771,7 @@ const UI_Manager = {
             floppyB  : coche("#floppy-option"),
             tape     : coche("#tape-option"),
             ram      : coche("#ram-option"),
+            ram4     : coche("#ram4-option"),
         };
     },
 
@@ -831,14 +845,14 @@ const UI_Manager = {
 
         brancher(document.querySelector('#drivea-eject'), 'click', function () {
             if (Floppy_Drive_A.isDirty) {
-                if (confirm("La disquette a été modifiée. Voulez-vous la sauvegarder avant l'éjection ?")) {
+                if (confirm((window.jscpcT || (s => s))("La disquette a été modifiée. Voulez-vous la sauvegarder avant l'éjection ?"))) {
                     downloadDisk(Floppy_Drive_A);
                 }
             }
             Floppy_Drive_A.diskImage = null;
             Floppy_Drive_A.isDirty   = false;
             const nom = document.querySelector('#drivea-filename');
-            if (nom) nom.textContent = 'Vide';
+            if (nom) nom.textContent = (window.jscpcT || (s => s))('Vide');
             const liste = document.querySelector('#drivea-programs');
             if (liste) { liste.style.display = 'none'; liste.replaceChildren(); }
             this.classList.remove('button');
@@ -857,14 +871,14 @@ const UI_Manager = {
 
         brancher(document.querySelector('#driveb-eject'), 'click', function () {
             if (Floppy_Drive_B.isDirty) {
-                if (confirm("La disquette a été modifiée. Voulez-vous la sauvegarder avant l'éjection ?")) {
+                if (confirm((window.jscpcT || (s => s))("La disquette a été modifiée. Voulez-vous la sauvegarder avant l'éjection ?"))) {
                     downloadDisk(Floppy_Drive_B);
                 }
             }
             Floppy_Drive_B.diskImage = null;
             Floppy_Drive_B.isDirty   = false;
             const nom = document.querySelector('#driveb-filename');
-            if (nom) nom.textContent = 'Vide';
+            if (nom) nom.textContent = (window.jscpcT || (s => s))('Vide');
             const liste = document.querySelector('#driveb-programs');
             if (liste) { liste.style.display = 'none'; liste.replaceChildren(); }
             this.classList.remove('button');
@@ -1007,8 +1021,8 @@ const UI_Manager = {
         const libelle = document.querySelector('#autotype-send-label');
         if (libelle) {
             libelle.textContent = (UI_Manager._modeAutotype() === 'memoire')
-                ? 'Transférer en mémoire'
-                : 'Injecter dans le CPC';
+                ? jscpcT('Transférer en mémoire')
+                : jscpcT('Injecter dans le CPC');
         }
         UI_Manager._noteAutotype('', '');
     },
@@ -1039,12 +1053,12 @@ const UI_Manager = {
      */
     _transfererEnMemoire(source) {
         if (typeof BasicTokenizer === 'undefined' || typeof ROM_Manager === 'undefined') {
-            UI_Manager._noteAutotype('Transfert mémoire indisponible.', 'erreur');
+            UI_Manager._noteAutotype(jscpcT('Transfert mémoire indisponible.'), 'erreur');
             return;
         }
 
-        const avertissement = 'Le transfert mémoire écrase le programme BASIC et ses '
-            + 'variables. Continuer ?';
+        const avertissement = jscpcT('Le transfert mémoire écrase le programme BASIC et ses '
+            + 'variables. Continuer ?');
         if (!window.confirm(avertissement)) return;
 
         const resultat = BasicTokenizer.injecter(
@@ -1055,15 +1069,18 @@ const UI_Manager = {
 
         if (!resultat.ok) {
             const erreur = resultat.erreurs[0];
-            UI_Manager._noteAutotype(
-                'Échec' + (erreur.ligne ? ' ligne ' + erreur.ligne : '') + ' : ' + erreur.message,
-                'erreur',
-            );
+            const prefixe = erreur.ligne
+                ? jscpcF('Échec ligne {line} : ', { line: erreur.ligne })
+                : jscpcT('Échec : ');
+            UI_Manager._noteAutotype(prefixe + erreur.message, 'erreur');
             return;
         }
 
         UI_Manager._noteAutotype(
-            resultat.lignes + ' ligne(s), ' + resultat.octets + ' octets — tapez RUN ou LIST',
+            jscpcF('{lines} ligne(s), {bytes} octets — tapez RUN ou LIST', {
+                lines: resultat.lignes,
+                bytes: resultat.octets,
+            }),
             'ok',
         );
     },
@@ -1096,7 +1113,7 @@ const UI_Manager = {
             if (file.name.toLowerCase().endsWith('.zip')) {
                 Snapshot_Manager.extractZipEntries(file, snaFiles => {
                     if (!snaFiles || snaFiles.length === 0) {
-                        if (nom) nom.textContent = 'Aucun snapshot';
+                        if (nom) nom.textContent = (window.jscpcT || (s => s))('Aucun snapshot');
                         eject?.classList.add('disabled-button');
                         return;
                     }
@@ -1133,7 +1150,7 @@ const UI_Manager = {
         brancher(document.querySelector('#snapshot-eject'), 'click', function () {
             if (this.classList.contains('disabled-button')) return;
             const nom = document.querySelector('#snapshot-filename');
-            if (nom) nom.textContent = 'Aucun snapshot';
+            if (nom) nom.textContent = (window.jscpcT || (s => s))('Aucun snapshot');
             const input = document.querySelector('#snapshot-input');
             if (input) input.value = '';
             const liste = document.querySelector('#snapshot-zipselect');
@@ -1306,8 +1323,11 @@ const UI_Manager = {
                 volume.value = val;
                 volume.dispatchEvent(new Event('input'));
             }
+            // setVolume() expects the raw slider position (0–100); it applies
+            // the perceptual curve itself. Passing val / 100 made the volume
+            // almost inaudible after moving this slider.
             if (typeof Config_Manager !== 'undefined' && typeof Config_Manager.setVolume === 'function') {
-                Config_Manager.setVolume(val / 100);
+                Config_Manager.setVolume(val);
             }
         });
 
@@ -1319,11 +1339,11 @@ const UI_Manager = {
             if (_joystickOn) {
                 caseJoy?.classList.add('active');
                 this.classList.remove('disabled');
-                this.setAttribute('title', 'Joystick clavier (actif)');
+                this.setAttribute('title', jscpcT('Joystick clavier (actif)'));
             } else {
                 caseJoy?.classList.remove('active');
                 this.classList.add('disabled');
-                this.setAttribute('title', 'Joystick clavier (désactivé)');
+                this.setAttribute('title', jscpcT('Joystick clavier (désactivé)'));
             }
         });
 

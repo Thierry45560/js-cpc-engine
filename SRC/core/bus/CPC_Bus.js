@@ -186,9 +186,22 @@ Audio_Output.link({
     getAudioOutput : () => Config_Manager.audioOutputFunction,
     getTapeBitOut  : () => TapeController.tapeBitOut,
     getMotorRelay  : () => TapeController.motorRelay,
+    // A tape is only audible while it is actually being read: the motor relay
+    // follows port C bit 4, which the PSG driver toggles on every data write.
+    getTapePlaying : () => TapeController.tapeState === TapeController.STATE_PLAY
+                        && !!Tape_Recorder.diskImage,
     getChanA       : () => PSG_Sound_AY38910.Output_ChanA,
     getChanB       : () => PSG_Sound_AY38910.Output_ChanB,
     getChanC       : () => PSG_Sound_AY38910.Output_ChanC,
+    // Direct PSG reference: the 125 kHz mixing path reads `Output_ChanA/B/C`
+    // as properties instead of going through three accessor calls.
+    getPsg         : () => PSG_Sound_AY38910,
+    // Cassette contribution of the mix in a single call (±0.15 while a tape is
+    // being read, 0 otherwise).
+    getTapeOffset  : () => (TapeController.tapeState === TapeController.STATE_PLAY
+                        && !!Tape_Recorder.diskImage)
+                        ? (TapeController.tapeBitOut === 1 ? 0.15 : -0.15)
+                        : 0,
     psgClock       : () => PSG_Sound_AY38910.Clock_Cycle(),
 });
 
@@ -265,12 +278,14 @@ PriManager.link({
  * Video_Hardware (Display.js)
  * machineType is a local property (default: 2).
  * Receives palette application callbacks, ASIC PRI buffer, and CRTC
- * horizontal counter for sprite X alignment.
+ * counters for sprite alignment: hcc for the character position, hstart
+ * (R8[5:4], the "skew") for the character at which the display area starts.
  */
 Video_Hardware.link({
     applyQueuedColor   : ()    => Palette_Colors.applyQueuedColor(),
     getAsicPriBuffer   : ()    => PriManager.buffer,
     getHccCounter      : ()    => CRTC_Manager.hcc_counter,
+    getCrtcHStart      : ()    => (CRTC_Manager.registers[8] >> 4) & 3,
     getLineBufferOffset: ()    => Display_Sync_Manager.lineBufferOffset,
     setLineBufferOffset: (v)   => { Display_Sync_Manager.lineBufferOffset = v; },
     getCurrentLineY    : ()    => Display_Sync_Manager.currentLineY,
@@ -289,6 +304,8 @@ Display_Sync_Manager.link({
     display      : ()    => Video_Hardware.display(),
     setPixelIndex: (val) => { Video_Hardware.pixelIndex = val; },
     onFrame      : ()    => CPC_INPUT.keyboard.onFrame(),
+    // Bounds of the active picture, used by play.html to crop the overscan.
+    publishActiveRect: () => Video_Hardware.publishActiveRect(),
 });
 
 /**

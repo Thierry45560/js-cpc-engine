@@ -46,6 +46,7 @@ const Video_Hardware = {
     /** @type {Function|null} */ _getTopBorderLine   : null,
     /** @type {Function|null} */ _getAsicPriBuffer   : null,
     /** @type {Function|null} */ _getHccCounter      : null,
+    /** @type {Function|null} */ _getCrtcHStart      : null,
 
     /**
      * Injects external dependencies from CPC_Bus.js.
@@ -61,12 +62,37 @@ const Video_Hardware = {
         if (bus.getTopBorderLine)    this._getTopBorderLine    = bus.getTopBorderLine;
         if (bus.getAsicPriBuffer)    this._getAsicPriBuffer    = bus.getAsicPriBuffer;
         if (bus.getHccCounter)       this._getHccCounter       = bus.getHccCounter;
+        if (bus.getCrtcHStart)       this._getCrtcHStart       = bus.getCrtcHStart;
     },
 
     /** Pixel width of the internal render buffer. @type {number} */
     width : 783,
     /** Pixel height of the internal render buffer. @type {number} */
     height: 272,
+
+    /**
+     * Bounds of the active picture inside the displayed frame, in canvas
+     * pixels (x already excludes the 15-pixel buffer margin). Refreshed once
+     * per frame from the pixels actually rendered outside the border, so it
+     * follows the CRTC window of each game and enables overscan cropping.
+     * @type {{x:number,y:number,w:number,h:number}}
+     */
+    activeRect: { x: 0, y: 0, w: 0, h: 0 },
+    /** @type {number} */ _actMinX: 1e9,
+    /** @type {number} */ _actMaxX: -1,
+    /** @type {number} */ _actMinY: 1e9,
+    /** @type {number} */ _actMaxY: -1,
+
+    /**
+     * Lignes vides (un caractère CPC = 8 lignes) retirées de la fenêtre
+     * d'affichage en haut et en bas. Elles restent stables d'une frame à
+     * l'autre tant que leur détection ne change pas durablement.
+     * @type {number}
+     */
+    _padTop   : 0,
+    /** @type {number} */ _padBottom: 0,
+    /** @type {number} */ _padTopSeen: 0,
+    /** @type {number} */ _padBottomSeen: 0,
 
     /**
      * 12-bit colour → 32-bit RGBA table for colour monitor.
@@ -224,10 +250,15 @@ const Video_Hardware = {
         const buf = this.pixelBuffer32;
         let   px  = this.pixelIndex;
         let   col;
+        this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
             const pri = this._getAsicPriBuffer();
-            let sx = (this._getHccCounter() << 4);
+            // L'origine X des sprites est le premier caractère de la zone
+            // affichée. Ce caractère vaut hcc = hstart + 1 (la bordure est
+            // relue après le rendu du caractère), d'où le « - 1 » : sans lui
+            // les sprites sont décalés d'un caractère (16 pixels) vers la gauche.
+            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
                 if (i === 8) this._applyQueuedColor();
                 if ((i & 3) === 0) { col = pal[word & 15]; word >>>= 4; }
@@ -255,10 +286,13 @@ const Video_Hardware = {
         const buf = this.pixelBuffer32;
         let   px  = this.pixelIndex;
         let   col;
+        this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
             const pri = this._getAsicPriBuffer();
-            let sx = (this._getHccCounter() << 4);
+            // L'origine X des sprites est le premier caractère de la zone
+            // affichée (hcc = hstart + 1), d'où le « - 1 ».
+            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
                 if (i === 8)  this._applyQueuedColor();
                 if ((i & 1) === 0) { col = pal[word & 3]; word >>>= 2; }
@@ -285,10 +319,13 @@ const Video_Hardware = {
         const pal = this.hwPalette;
         const buf = this.pixelBuffer32;
         let   px  = this.pixelIndex;
+        this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
             const pri = this._getAsicPriBuffer();
-            let sx = (this._getHccCounter() << 4);
+            // L'origine X des sprites est le premier caractère de la zone
+            // affichée (hcc = hstart + 1), d'où le « - 1 ».
+            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
                 if (i === 8) this._applyQueuedColor();
                 const spc = pri[sx];
@@ -302,6 +339,101 @@ const Video_Hardware = {
                 buf[px++] = pal[word & 1];
                 word >>>= 1;
             }
+        }
+    },
+
+    /**
+     * Extends the active-picture bounds with a group of pixels rendered
+     * outside the border. Coordinates are converted to canvas pixels: the
+     * buffer starts 15 columns before the visible frame.
+     * @param {number} px    First pixel index in pixelBuffer32.
+     * @param {number} count Pixels rendered from that index.
+     * @returns {void}
+     */
+    _trackActive(px, count) {
+        const x   = (px % this.width) - 15;
+        const y   = (px / this.width) | 0;
+        const fin = x + count;
+        if (x   < this._actMinX) this._actMinX = x;
+        if (fin > this._actMaxX) this._actMaxX = fin;
+        if (y   < this._actMinY) this._actMinY = y;
+        if (y   > this._actMaxY) this._actMaxY = y;
+    },
+
+    /**
+     * Publishes the active bounds of the frame just rendered and starts a new
+     * accumulation. Frames without any active pixel keep the previous bounds,
+     * so a blank loading screen does not reset the crop.
+     * @returns {void}
+     */
+    publishActiveRect() {
+        if (this._actMinX <= this._actMaxX && this._actMinY <= this._actMaxY) {
+            const x = Math.max(0, this._actMinX);
+            const y = Math.max(0, this._actMinY);
+            const w = Math.min(this.width - 15, this._actMaxX) - x;
+            const h = Math.min(this.height, this._actMaxY + 1) - y;
+            // Ignore les frames dégénérées (écran éteint, zone minuscule) : on
+            // garde le dernier cadrage valide plutôt que de recadrer sur rien.
+            if (w >= 128 && h >= 64) {
+                this._syncPadding(this._paddingRows(y, h));
+                const top    = Math.min(this._padTop, h - 64);
+                const bottom = Math.min(this._padBottom, h - 64 - top);
+                this.activeRect = { x: x, y: y + top, w: w, h: h - top - bottom };
+            }
+        }
+        this._actMinX = 1e9;
+        this._actMaxX = -1;
+        this._actMinY = 1e9;
+        this._actMaxY = -1;
+    },
+
+    /**
+     * Détecte la ligne de caractères vide qui borde la fenêtre d'affichage :
+     * quand le jeu n'occupe pas toute la fenêtre du CRTC, les 8 lignes d'un
+     * caractère restent d'une seule couleur sur toute la largeur visible et se
+     * confondent avec la bordure. Le recadrage les retire.
+     * @param {number} y Première ligne de la zone active.
+     * @param {number} h Hauteur de la zone active.
+     * @returns {{top:number, bottom:number}} Lignes vides détectées (0 ou 8).
+     */
+    _paddingRows(y, h) {
+        const buf = this.pixelBuffer32;
+        if (!buf || h < 80) return { top: 0, bottom: 0 };
+        // pixelBuffer32 contient 15 colonnes de plus que le canevas (putImageData(-15)).
+        const blank = (row) => {
+            if (row < 0 || row >= this.height) return false;
+            const base = row * this.width + 15;
+            const ref  = buf[base];
+            for (let i = 1; i < 768; i++) if (buf[base + i] !== ref) return false;
+            return true;
+        };
+        const band = (from, step) => {
+            for (let i = 0; i < 8; i++) if (!blank(from + step * i)) return 0;
+            return 8;
+        };
+        return { top: band(y, 1), bottom: band(y + h - 8, -1) };
+    },
+
+    /**
+     * Applique la détection des lignes vides après quelques frames, pour
+     * qu'une image transitoire (fondu, écran de chargement) ne fasse pas
+     * sauter le cadrage.
+     * @param {{top:number, bottom:number}} pad Lignes détectées sur la frame.
+     * @returns {void}
+     */
+    _syncPadding(pad) {
+        const CONFIRM = 10;
+        if (pad.top === this._padTop) {
+            this._padTopSeen = 0;
+        } else if (++this._padTopSeen >= CONFIRM) {
+            this._padTop = pad.top;
+            this._padTopSeen = 0;
+        }
+        if (pad.bottom === this._padBottom) {
+            this._padBottomSeen = 0;
+        } else if (++this._padBottomSeen >= CONFIRM) {
+            this._padBottom = pad.bottom;
+            this._padBottomSeen = 0;
         }
     },
 
@@ -401,6 +533,9 @@ const Display_Sync_Manager = {
     /** Called after each emulated frame is rendered, independent of host FPS. */
     _onFrame: null,
 
+    /** Publishes the active-picture bounds before a frame is displayed. */
+    _publishActiveRect: null,
+
     /** Canvas pixel width (passed from Video_Hardware). @type {number} */
     displayWidth : 768,
     /** Canvas pixel height. @type {number} */
@@ -416,6 +551,7 @@ const Display_Sync_Manager = {
         if (bus.display)             this._display      = bus.display;
         if (bus.setPixelIndex)       this._setPixelIndex = bus.setPixelIndex;
         if (bus.onFrame)             this._onFrame = bus.onFrame;
+        if (bus.publishActiveRect)   this._publishActiveRect = bus.publishActiveRect;
     },
 
     /**
@@ -551,6 +687,7 @@ const Display_Sync_Manager = {
         const vsyncReady  = (this.currentLineY >= this.VSYNC_MIN_LINES) && (this.vblankCounter === 26);
 
         if (forceRender || vsyncReady) {
+            this._publishActiveRect?.();
             this._display();
             this._onFrame?.();
 

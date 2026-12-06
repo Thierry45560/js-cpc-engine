@@ -293,6 +293,9 @@ const ASIC_Manager = {
         if (offset >= 0x2C00 && offset <= 0x2C0F) {
             if ((offset & 0x0F) === 15) return this._getDmaStatus();
             const chId = (offset >>> 2) & 3;
+            // 0x2C0C–0x2C0E select a fourth, non-existent channel ("channel 3"):
+            // the ASIC only exposes 3 channels, so these addresses read as 0xFF.
+            if (chId > 2) return 0xFF;
             const ch = this._getDmaChannels()[chId];
             switch (offset & 3) {
                 case 0: return ch.pointer & 0xFF;
@@ -359,6 +362,8 @@ const ASIC_Manager = {
 
         if (offset >= 0x2C00 && offset <= 0x2C0F) {
             const chId = (offset >>> 2) & 3;
+            // 0x2C0C–0x2C0E map to a fourth, non-existent channel: ignore.
+            if (chId > 2) return;
             const ch = this._getDmaChannels()[chId];
             switch (offset & 0x0F) {
                 case 0: case 4: case 8: ch.pointer = (ch.pointer & 0xFF00) | (value & 0xFE); break;

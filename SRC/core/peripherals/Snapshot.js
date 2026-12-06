@@ -11,7 +11,12 @@
  *   v1: 256-byte header + 64 KB RAM dump
  *   v2: v1 + Machine_Type field + optional chunks
  *   v3: v2 + FDC / CRTC / ASIC state + extended counters + optional chunks
- *   Chunks follow the RAM at offset 256+dumpSize; only "CPC+" is currently parsed.
+ *   Chunks follow the RAM at offset 256+dumpSize. Parsed chunks:
+ *     - "CPC+"          — CPC+ ASIC / DMA state
+ *     - "MEM0".."MEM8"  — 64 KB RAM banks, RLE-compressed (0xE5 control byte)
+ *
+ * Compressed v3 snapshots store 0 in the memory-dump-size field and keep all
+ * RAM in MEMn chunks; each bank is 64 KB once decompressed.
  *
  * Global dependencies: Emulator_Core, launch_debugger, JSZip
  */
@@ -68,7 +73,7 @@ const SNA_Parser = {
             alert("[SNA Parser] Error: Invalid snapshot version");
         }
 
-        if ((version === 2 && data[109] > 3) || (version === 3 && data[109] > 6)) {
+        if ((version === 2 && data[109] > 5) || (version === 3 && data[109] > 6)) {
             alert(`[SNA Parser] Error: CPC model unrecognized in snapshot v${version}`);
         } else {
             Machine_Type = (version === 2 || version === 3) ? data[109] : 2;
@@ -103,9 +108,13 @@ const SNA_Parser = {
         CPU_Z80.alt8[4] = data[44]; // L'
         CPU_Z80.alt8[5] = data[45]; // H'
 
-        // Gate Array — palette
+        // Gate Array — palette. Values above 31 are not hardware colour
+        // indexes (CPC+ ASIC pens) and would leave the pen colour undefined;
+        // they are skipped and restored later by the "CPC+" chunk.
         Palette_Colors.selectedPen = data[46];
-        for (let i = 0; i <= 16; i++) Palette_Colors.setHardwareColor(i, data[47 + i]);
+        for (let i = 0; i <= 16; i++) {
+            if (data[47 + i] <= 31) Palette_Colors.setHardwareColor(i, data[47 + i]);
+        }
         ROM_Manager.updateRomConfig(data[64]);
         Palette_Colors.applyPaletteMode();
 
@@ -119,19 +128,22 @@ const SNA_Parser = {
         CRTC_Manager.r5_vta   = CRTC_Manager.registers[5];
         CRTC_Manager.r9_mra   = CRTC_Manager.registers[9];
 
-        // ROMs and PPI
+        // ROMs and PPI — the control word is applied first because it clears
+        // the port latches; the stored port values are restored afterwards.
+        // Unimplemented mode bits (group A bits 6:5, group B bit 2) are masked
+        // out: snapshots from other emulators may store arbitrary values there,
+        // and restoring one must not raise a "PPI mode not implemented" error.
         ROM_Manager.selectedUpperRom = data[85];
-        PPI_8255.portA = data[86];
-        PPI_8255.portB = data[87];
-        PPI_8255.portC = data[88];
-
         if (data[89] >>> 7) {
-            PPI_8255.writeControlPPI(data[89]);
+            PPI_8255.writeControlPPI(data[89] & 0x9B);
         } else {
             PPI_8255.dirA = 0; PPI_8255.dirB = 1;
             PPI_8255.dirCLower = 0; PPI_8255.dirCUpper = 0;
             PPI_8255.modeA = 0; PPI_8255.modeB = 0;
         }
+        PPI_8255.portA = data[86];
+        PPI_8255.portB = data[87];
+        PPI_8255.portC = data[88];
 
         // PSG AY-3-8910
         for (let i = 0; i <= 15; i++) {
@@ -140,14 +152,22 @@ const SNA_Parser = {
         }
         PSG_Sound_AY38910.selectRegisterPSG(data[90]);
 
-        // RAM dump
+        // RAM dump — v3 compressed snapshots write 0 here and carry the RAM
+        // in MEM0..MEM8 chunks instead (parsed below).
         const dumpSizeKb = read16bitLE(data, 107);
-        if (dumpSizeKb % 64 !== 0 || dumpSizeKb < 64 || dumpSizeKb > 576) {
+        if (dumpSizeKb % 64 !== 0 || dumpSizeKb > 576
+            || (dumpSizeKb === 0 && version !== 3)) {
             alert("[SNA Parser] Error: Invalid dumpsize");
         }
         const ramBytes = 1024 * dumpSizeKb;
         this.dumpSizeBytes = ramBytes;
-        for (let i = 0; i < ramBytes; i++) Memory_Manager.ramData[i] = data[256 + i];
+        if (ramBytes > 0) {
+            const available = Math.max(0, Math.min(ramBytes, data.length - 256));
+            if (available < ramBytes) {
+                console.warn(`[SNA Parser] RAM dump truncated: ${available}/${ramBytes} bytes`);
+            }
+            for (let i = 0; i < available; i++) Memory_Manager.ramData[i] = data[256 + i];
+        }
 
         // v3 extended state — FDC, CRTC counters, sync flags, Gate Array
         if (version === 3) {
@@ -180,8 +200,10 @@ const SNA_Parser = {
 
         // Optional chunks following the RAM dump
         let chunkOffset = 256 + ramBytes;
-        while (chunkOffset < data.length) {
-            chunkOffset += this.parseSnaChunk(data, chunkOffset);
+        while (chunkOffset + 8 <= data.length) {
+            const consumed = this.parseSnaChunk(data, chunkOffset);
+            if (consumed < 8) break;
+            chunkOffset += consumed;
         }
     },
 
@@ -197,7 +219,9 @@ const SNA_Parser = {
             const dumpSizeKb  = (Memory_Manager.ramData.length >= 131072) ? 128 : 64;
             const dumpSizeB   = dumpSizeKb * 1024;
             this.dumpSizeBytes = dumpSizeB;
-            const sna         = new Uint8Array(256 + dumpSizeB);
+            const plusChunk   = (typeof Machine_Type !== 'undefined' && Machine_Type >= 4)
+                ? this.buildPlusChunk() : null;
+            const sna         = new Uint8Array(256 + dumpSizeB + (plusChunk ? plusChunk.length : 0));
             const dv          = new DataView(sna.buffer);
 
             // Signature and version
@@ -226,17 +250,20 @@ const SNA_Parser = {
             sna[42] = CPU_Z80.alt8[2]; sna[43] = CPU_Z80.alt8[3];
             sna[44] = CPU_Z80.alt8[4]; sna[45] = CPU_Z80.alt8[5];
 
-            // Gate Array — selected pen and hardware colour values
+            // Gate Array — selected pen and hardware colour values.
+            // CPC+ ASIC pens keep -1 in hwColorValues; only a valid 0–31
+            // hardware colour index is written to the header — the real CPC+
+            // palette is carried by the "CPC+" chunk instead.
             sna[46] = Palette_Colors.selectedPen & 0xFF;
             for (let i = 0; i <= 16; i++) {
-                sna[47 + i] = Palette_Colors.hwColorValues[i] & 0xFF;
+                const v = Palette_Colors.hwColorValues[i];
+                sna[47 + i] = (v >= 0 && v <= 31) ? v : 0;
             }
 
-            // GA ROM config and memory banking registers
-            sna[64] = (ROM_Manager.romConfig !== undefined)
-                ? (ROM_Manager.romConfig & 0xFF) : 0x00;
-            sna[65] = (Memory_Manager.bankingReg !== undefined)
-                ? (Memory_Manager.bankingReg & 0xFF) : 0x00;
+            // GA ROM config and memory banking registers — the raw bytes last
+            // written by the program, so paging and ROM visibility round-trip.
+            sna[64] = ROM_Manager.configRegister & 0xFF;
+            sna[65] = Memory_Manager.bankingRegister & 0xFF;
 
             // CRTC registers
             sna[66] = CRTC_Manager.selectedRegister & 0xFF;
@@ -251,19 +278,16 @@ const SNA_Parser = {
             sna[87] = PPI_8255.portB & 0xFF;
             sna[88] = PPI_8255.portC & 0xFF;
 
-            // PPI control byte — bit 7=1: mode control word
-            // Format: 1 [modeA:2] [dirA] [dirCUpper] [modeB] [dirCLower] [dirB]
-            if (PPI_8255.controlByte !== undefined) {
-                sna[89] = PPI_8255.controlByte & 0xFF;
-            } else {
-                sna[89] = 0x80
-                    | ((PPI_8255.modeA      & 0x03) << 5)
-                    | ((PPI_8255.dirA       & 0x01) << 4)
-                    | ((PPI_8255.dirCUpper  & 0x01) << 3)
-                    | ((PPI_8255.modeB      & 0x01) << 2)
-                    | ((PPI_8255.dirCLower  & 0x01) << 1)
-                    |  (PPI_8255.dirB       & 0x01);
-            }
+            // PPI control byte — bit 7=1: mode control word.
+            // Encoded exactly as writeControlPPI() decodes it:
+            // 1 [modeA:2] [dirA] [dirCLower] [modeB] [dirB] [dirCUpper]
+            // Group A/B modes are kept at 0: they are not implemented on CPC,
+            // and replaying a non-zero mode would raise an error on restore.
+            sna[89] = 0x80
+                | ((PPI_8255.dirA      & 0x01) << 4)
+                | ((PPI_8255.dirCLower & 0x01) << 3)
+                | ((PPI_8255.dirB      & 0x01) << 1)
+                |  (PPI_8255.dirCUpper & 0x01);
 
             // PSG AY-3-8910
             sna[90] = PSG_Sound_AY38910.selectedRegister & 0xFF;
@@ -277,8 +301,9 @@ const SNA_Parser = {
             dv.setUint16(107, dumpSizeKb, true);
             sna[109] = (typeof Machine_Type !== 'undefined') ? (Machine_Type & 0xFF) : 2;
 
-            // RAM dump
+            // RAM dump, then the optional "CPC+" chunk
             sna.set(Memory_Manager.ramData.subarray(0, dumpSizeB), 256);
+            if (plusChunk) sna.set(plusChunk, 256 + dumpSizeB);
 
             return sna;
 
@@ -290,8 +315,94 @@ const SNA_Parser = {
     },
 
     /**
+     * Serialises the CPC+ ASIC state as a "CPC+" SNA chunk.
+     * The payload mirrors what parseSnaChunk() consumes, so a snapshot taken
+     * on a CPC+ restores its ASIC palette, sprites, registers and DMA state.
+     * Without it, restoring a CPC+ snapshot loses the 12-bit palette (the
+     * screen stays black) because the v2 header only carries GA colours.
+     * @returns {Uint8Array} Chunk header ("CPC+", 32-bit LE size) + payload.
+     */
+    buildPlusChunk() {
+        const payload = new Uint8Array(2840);
+        let pos = 0;
+
+        // Sprite pixel data: 4096 nibbles packed two per byte (0x0000–0x0FFF)
+        for (let i = 0; i < 2048; i++) {
+            payload[pos++] = (ASIC_Manager.read(2 * i) << 4) | ASIC_Manager.read(2 * i + 1);
+        }
+
+        // Sprite attributes: 16 sprites × 5 words × 8 bytes (4 used, 4 padding)
+        let asicAddr = 0x2000;
+        for (let s = 0; s < 16; s++) {
+            for (let w = 0; w < 5; w++) {
+                for (let k = 0; k < 4; k++) payload[pos++] = ASIC_Manager.read(asicAddr + k);
+                pos += 4;
+                asicAddr += 8;
+            }
+        }
+
+        // ASIC palette: 32 colours × 2 bytes, then pens 0–15 again because the
+        // 96-byte block spans 0x2400–0x245F and wraps onto those pens.
+        const paletteStart = pos;
+        for (let i = 0; i < 32; i++) {
+            payload[pos++] = ASIC_Manager.read(0x2400 + 2 * i);
+            payload[pos++] = ASIC_Manager.read(0x2401 + 2 * i);
+        }
+        payload.set(payload.subarray(paletteStart, paletteStart + 32), pos);
+        pos += 32;
+
+        // General registers 0x2800–0x2805
+        for (let addr = 0x2800; addr <= 0x2805; addr++) payload[pos++] = ASIC_Manager.read(addr);
+
+        // Lower-ROM select byte, then padding
+        payload[pos++] = Memory_Manager.asicRomSelect & 0xFF;
+        pos++;
+
+        // Unused registers 0x2808–0x280F
+        pos += 8;
+
+        // DMA channel registers (3 × 4 bytes: pointer low/high, prescaler, pad)
+        let dmaBase = 0x2C00;
+        for (let ch = 0; ch < 3; ch++) {
+            payload[pos++] = ASIC_Manager.read(dmaBase);
+            payload[pos++] = ASIC_Manager.read(dmaBase + 1);
+            payload[pos++] = ASIC_Manager.read(dmaBase + 2);
+            pos++;
+            dmaBase += 4;
+        }
+        pos += 3;
+
+        // DMA status/control, then per-channel runtime state
+        payload[pos++] = ASIC_DMA_Controller.statusControl & 0xFF;
+        for (let ch = 0; ch <= 2; ch++) {
+            const c = ASIC_DMA_Controller.channels[ch];
+            payload[pos++] = c.loopCount & 0xFF;
+            payload[pos++] = (c.loopCount >>> 8) & 0xFF;
+            payload[pos++] = c.loopStart & 0xFF;
+            payload[pos++] = (c.loopStart >>> 8) & 0xFF;
+            payload[pos++] = c.pauseValue & 0xFF;
+            payload[pos++] = (c.pauseValue >>> 8) & 0xFF;
+            payload[pos++] = c.prescalerCurrent & 0xFF;
+        }
+        pos++;
+
+        // ASIC lock state, encoded as parseSnaChunk() decodes it (0 = locked),
+        // and unlock-sequence position (the parser subtracts 2).
+        payload[pos++] = ASIC_Manager.asicLocked ? 0 : 1;
+        payload[pos++] = (ASIC_Manager.asicUnlockState + 2) & 0xFF;
+
+        const chunk = new Uint8Array(8 + payload.length);
+        const sig   = "CPC+";
+        for (let i = 0; i < 4; i++) chunk[i] = sig.charCodeAt(i);
+        new DataView(chunk.buffer).setUint32(4, payload.length, true);
+        chunk.set(payload, 8);
+        return chunk;
+    },
+
+    /**
      * Parses one optional SNA chunk starting at `offset` in `data`.
-     * Currently only the "CPC+" chunk is handled; unknown chunks are logged and skipped.
+     * "CPC+" and "MEM0".."MEM8" chunks are handled; unknown chunks are
+     * logged and skipped.
      *
      * "CPC+" chunk layout:
      *   2048 bytes   — ASIC palette (4-bit pairs packed into bytes)
@@ -307,6 +418,10 @@ const SNA_Parser = {
      *   1 byte       — ASIC lock state (0 = unlocked)
      *   1 byte       — ASIC unlock state machine position
      *
+     * "MEM0".."MEM8" chunks each hold one 64 KB RAM bank compressed with a
+     * simple RLE scheme (see decodeRle). They take priority over the flat RAM
+     * dump, and their presence is what allows the dump-size field to be 0.
+     *
      * @param {Uint8Array} data   - Full SNA file bytes.
      * @param {number}     offset - Byte offset of the chunk header in data.
      * @returns {number} Total bytes consumed: chunk payload size + 8 (header).
@@ -315,6 +430,30 @@ const SNA_Parser = {
         const chunkId   = bytesToString(data, offset, 4);
         const chunkSize = read32bitLE(data, offset + 4);
         let   pos       = offset + 8;
+
+        if (/^MEM[0-8]$/.test(chunkId)) {
+            const bank = chunkId.charCodeAt(3) - 0x30;
+            const base = bank * 0x10000;
+            if (base + 0x10000 > Memory_Manager.ramData.length) {
+                console.warn(`[SNA Parser] MEM chunk ${chunkId} outside RAM`);
+            } else if (chunkSize === 0x10000) {
+                // Bank stored raw: the compressor gave up on it (RASM, CPCEC).
+                const available = Math.max(0, Math.min(0x10000, data.length - pos));
+                Memory_Manager.ramData.set(data.subarray(pos, pos + available), base);
+                if (available < 0x10000) {
+                    console.warn(`[SNA Parser] MEM chunk ${chunkId}: ${available}/65536 raw bytes`);
+                }
+                this.dumpSizeBytes = Math.max(this.dumpSizeBytes, base + 0x10000);
+            } else {
+                const written = this.decodeRle(data, pos, chunkSize,
+                                               Memory_Manager.ramData, base, 0x10000);
+                if (written < 0x10000) {
+                    console.warn(`[SNA Parser] MEM chunk ${chunkId}: ${written}/65536 bytes`);
+                }
+                this.dumpSizeBytes = Math.max(this.dumpSizeBytes, base + 0x10000);
+            }
+            return chunkSize + 8;
+        }
 
         if (chunkId === "CPC+") {
             for (let i = 0; i < 2048; i++) {
@@ -378,6 +517,43 @@ const SNA_Parser = {
     },
 
     /**
+     * Decompresses one MEMn chunk into the RAM buffer.
+     *
+     * Encoding (CPC SNA v3): every byte is literal except 0xE5, the control
+     * byte. `E5 <count> <value>` repeats <value> <count> times, and `E5 00`
+     * is an escaped literal 0xE5. A run never exceeds 255 bytes.
+     *
+     * @param {Uint8Array} data         - Full SNA file bytes.
+     * @param {number}     offset       - First compressed byte (after chunk header).
+     * @param {number}     length       - Compressed payload length in bytes.
+     * @param {Uint8Array} target       - Destination RAM buffer.
+     * @param {number}     targetOffset - Start offset of the 64 KB bank.
+     * @param {number}     targetLength - Maximum bytes to write (64 KB).
+     * @returns {number} Number of bytes written.
+     */
+    decodeRle(data, offset, length, target, targetOffset, targetLength) {
+        const end   = Math.min(data.length, offset + length);
+        const limit = targetOffset + targetLength;
+        let   i     = offset;
+        let   out   = targetOffset;
+
+        while (i < end && out < limit) {
+            const b = data[i++];
+            if (b !== 0xE5) { target[out++] = b; continue; }
+
+            if (i >= end) break;
+            const count = data[i++];
+            if (count === 0) { target[out++] = 0xE5; continue; }
+            if (i >= end) break;
+
+            const value = data[i++];
+            const stop  = Math.min(limit, out + count);
+            while (out < stop) target[out++] = value;
+        }
+        return out - targetOffset;
+    },
+
+    /**
      * Reads the AMSDOS CP/M directory from a parsed DSK image and returns
      * a list of visible files (non-deleted, non-system, extent 0 only).
      * Scans sector IDs 0xC1–0xC4 on track 0 side 0.
@@ -403,17 +579,25 @@ const SNA_Parser = {
                     const isSystemFile = (data[i + 10] & 0x80) !== 0;
                     if (isSystemFile) continue;
 
-                    let name = "";
+                    // DEL (0x7F) comes from directory artwork ("CATALOG art")
+                    // or corrupt entries, not files: hiding it keeps the listing
+                    // clean. Bit 7 is ignored, as on hardware.
+                    let name = "", ext = "", visible = true;
                     for (let j = 1; j <= 8; j++) {
                         const c = data[i + j] & 0x7F;
-                        if (c > 32) name += String.fromCharCode(c);
+                        // DEL is used by "CATALOG art"; other low bytes are
+                        // padding (some protected disks use them in real names).
+                        if (c === 0x7F) { visible = false; break; }
+                        if (c > 0x20) name += String.fromCharCode(c);
                     }
+                    if (!visible) continue;
 
-                    let ext = "";
                     for (let j = 9; j <= 11; j++) {
-                        const c = data[i + j] & 0x7F;
-                        if (c > 32) ext += String.fromCharCode(c);
+                        const c = data[i + j] & 0x7F; // bit 7 = attribute flag
+                        if (c === 0x7F) { visible = false; break; }
+                        if (c > 0x20) ext += String.fromCharCode(c);
                     }
+                    if (!visible) continue;
 
                     const fullName = name + "." + ext;
                     const extent   = data[i + 12];
@@ -453,6 +637,14 @@ const Snapshot_Manager = {
      * @type {Array<{name:string, entry:Object}>|null}
      */
     currentZipEntries: null,
+
+    /**
+     * Callback invoked by requestQuickSave() with the captured bytes
+     * (null when the capture failed). Set by the Quick Save button / F5
+     * shortcut of the game pages before calling requestQuickSave().
+     * @type {((sna: Uint8Array|null) => void)|null}
+     */
+    _quickSaveCallback: null,
 
     /**
      * Captures the current emulator state, serialises it to SNA v2, and triggers
@@ -495,6 +687,32 @@ const Snapshot_Manager = {
         this.currentSnapshot = snaData;
 
         console.log(`[Snapshot] Saved: ${filename} (${snaData.length} bytes)`);
+    },
+
+    /**
+     * Captures the current emulator state in memory, without downloading it.
+     * Used by the Quick Save button / F5 shortcut: the SNA bytes end up in
+     * `_quickSaveCallback` and are restored later by SNA_Parser.parseFile().
+     * The emulator is paused during serialisation, as in takeSnapshot().
+     * @returns {Uint8Array|null} Captured SNA bytes, or null on failure.
+     */
+    requestQuickSave() {
+        let snaData = null;
+
+        if (typeof Emulator_Core !== 'undefined' && typeof SNA_Parser !== 'undefined') {
+            Emulator_Core.pauseEmulator();
+            try {
+                snaData = SNA_Parser.saveFile();
+            } finally {
+                Emulator_Core.resumeEmulator();
+            }
+            if (snaData) this.currentSnapshot = snaData;
+        }
+
+        if (typeof this._quickSaveCallback === 'function') {
+            this._quickSaveCallback(snaData);
+        }
+        return snaData;
     },
 
     /**

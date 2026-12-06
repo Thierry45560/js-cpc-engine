@@ -1,43 +1,123 @@
 /**
  * @file        game.js
- * @description Game page logic — URL parameter parsing, ROM loading, media
- *              insertion and UI management (loading overlay, header buttons,
- *              sound, joystick, fullscreen).
+ * @description Logique de la page de jeu — Lecture des paramètres d'URL,
+ *              chargement des ROMs, insertion du média et gestion de l'UI
+ *              (overlay de chargement, boutons header, son, joystick, plein écran).
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — Amstrad in your browser
- * @depends     Emulator_Core, CPU_Z80, Audio_Output, Config_Manager,
+ * @project     JS CPC V2 — L'Amstrad dans votre Navigateur
+ * @depends     jQuery, Emulator_Core, CPU_Z80, Audio_Output, Config_Manager,
  *              DSK_Parser, SNA_Parser, Floppy_Drive_A, CPC_INPUT
  */
 
 'use strict';
 
-/* -------------------------------------------------------------
+/* ─────────────────────────────────────────────────────────────
    STUB — launch_debugger()
-   Required by Emulator_Core; the debugger is disabled on game.html.
-   ------------------------------------------------------------- */
+   Requis par Emulator_Core ; le débogueur est désactivé sur game.html.
+   ───────────────────────────────────────────────────────────── */
 function launch_debugger() {
     try {
         if (typeof CPU_Z80 !== 'undefined') CPU_Z80.updateUI();
-    } catch (e) { /* silent */ }
+    } catch (e) { /* silencieux */ }
 }
 
-/* -------------------------------------------------------------
-   MEDIA DIRECTORIES BY TYPE
-   ------------------------------------------------------------- */
+/* ─────────────────────────────────────────────────────────────
+   RÉPERTOIRES PAR TYPE DE MÉDIA
+   ───────────────────────────────────────────────────────────── */
 var MEDIA_DIRS = {
     disc: '/DSK/',
     snap: '/SNA/',
     cart: '/CPR/'
 };
 
-/* -------------------------------------------------------------
-   URL PARAMETER PARSING
-   New format    : ?disc=X | ?snap=X | ?cart=X
-   Legacy format : ?type=disc&file=X  (backwards compatibility)
-   ------------------------------------------------------------- */
+/* ─────────────────────────────────────────────────────────────
+   INTÉGRATION EXTERNE (play.html)
+   ?game=<URL absolue du média> remplace le couple type/file :
+   le média n'est plus cherché dans /DSK/, /SNA/ ou /CPR/.
+   ───────────────────────────────────────────────────────────── */
+
+/** Types de média déduits de l'extension du fichier distant. */
+var MEDIA_TYPES_BY_EXT = { dsk: 'disc', sna: 'snap', cpr: 'cart' };
+
+/** Identifiants du sélecteur machine pour chaque valeur de ?cpctype=. */
+var MACHINE_BY_CPCTYPE = {
+    '0': 'boot_cpc464',
+    '1': 'boot_cpc664',
+    '2': 'boot_cpc6128',
+    '4': 'boot_6128plus'
+};
+
+/**
+ * Nettoie et complète l'URL fournie en paramètre.
+ * Les guillemets de l'exemple (?game="www.site.com/disk.dsk") sont retirés,
+ * et un schéma https:// est ajouté quand seul le nom d'hôte est fourni.
+ * @param {string} raw - Valeur brute du paramètre `game`.
+ * @returns {string} URL utilisable, ou chaîne vide.
+ */
+function normalizeMediaUrl(raw) {
+    var url = String(raw || '').trim().replace(/^["']+|["']+$/g, '');
+    if (!url) return '';
+    if (url.indexOf('//') === 0) return window.location.protocol + url;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
+    if (url.charAt(0) === '/') return window.location.origin + url;
+    // « www.exemple.com/jeu.dsk » : schéma absent, hôte reconnaissable.
+    if (/^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:\/|$)/i.test(url)) return 'https://' + url;
+    return url;
+}
+
+/**
+ * Déduit le type de média de l'extension de l'URL (query string ignorée).
+ * @param {string} url - URL du média.
+ * @returns {'disc'|'snap'|'cart'|null}
+ */
+function guessMediaType(url) {
+    var path = String(url).split('#')[0].split('?')[0].toLowerCase();
+    var ext  = path.substring(path.lastIndexOf('.') + 1);
+    return MEDIA_TYPES_BY_EXT[ext] || null;
+}
+
+/**
+ * Extrait le nom de fichier d'une URL (dernier segment, décodé).
+ * Sert à l'affichage et à l'auto-run, qui attend un nom de fichier DSK.
+ * @param {string} url - URL du média.
+ * @returns {string}
+ */
+function fileNameFromUrl(url) {
+    var path = String(url).split('#')[0].split('?')[0];
+    var name = path.substring(path.lastIndexOf('/') + 1);
+    try { name = decodeURIComponent(name); } catch (e) { /* nom laissé tel quel */ }
+    return name || 'media';
+}
+
+/**
+ * Applique ?cpctype= au sélecteur machine avant le bootstrap des ROMs.
+ * 0 = CPC 464, 1 = CPC 664, 2 = CPC 6128, 4 = CPC 6128 Plus.
+ * @param {URLSearchParams} params - Paramètres de l'URL.
+ * @returns {void}
+ */
+function applyCpcTypeParam(params) {
+    var raw = params.get('cpctype');
+    if (raw === null) return;
+    var machine = MACHINE_BY_CPCTYPE[String(raw).trim()];
+    if (!machine) return;
+    var select = document.getElementById('snapshot');
+    if (select) select.value = machine;
+    // Mémorisé pour UI_Manager.bindSnapshotSelector(), qui remet le sélecteur à
+    // « none » au démarrage : sans cela le choix serait perdu avant le boot.
+    window._cpcTypeMachine = machine;
+    window._cpcType = parseInt(String(raw).trim(), 10);
+}
+
+/* ─────────────────────────────────────────────────────────────
+   LECTURE DES PARAMÈTRES D'URL
+   Nouveau format : ?disc=X | ?snap=X | ?cart=X
+   Encart        : ?game=<URL absolue> [&cpctype=0|1|2|4]
+   Ancien format : ?type=disc&file=X  (rétrocompatibilité)
+   ───────────────────────────────────────────────────────────── */
 (function parseUrlParams() {
     var params = new URLSearchParams(window.location.search);
     var _type, _file;
+    var _externalUrl = null;
 
     if      (params.get('disc')) { _type = 'disc'; _file = params.get('disc'); }
     else if (params.get('snap')) { _type = 'snap'; _file = params.get('snap'); }
@@ -45,32 +125,70 @@ var MEDIA_DIRS = {
     else if (params.get('file')) {
         _type = (params.get('type') || 'disc').toLowerCase();
         _file = params.get('file');
+    } else if (params.get('game')) {
+        _externalUrl = normalizeMediaUrl(params.get('game'));
+        if (_externalUrl) {
+            _type = (params.get('type') || guessMediaType(_externalUrl) || 'disc').toLowerCase();
+            _file = fileNameFromUrl(_externalUrl);
+        }
+    } else if (window.JSCPC_GAME && window.JSCPC_GAME.file) {
+        _type = (window.JSCPC_GAME.type || 'disc').toLowerCase();
+        _file = window.JSCPC_GAME.file;
     }
 
-    window._urlType  = _type  || null;
-    window._urlFile  = _file  || null;
-    window._mediaDir = _type  ? (MEDIA_DIRS[_type] || '/DSK/') : null;
-    window._fullPath = (_type && _file) ? (window._mediaDir + _file) : null;
+    window._urlType       = _type  || null;
+    window._urlFile       = _file  || null;
+    window._externalMedia = !!_externalUrl;
+    window._mediaDir      = _type  ? (MEDIA_DIRS[_type] || '/DSK/') : null;
+    window._fullPath      = _externalUrl || ((_type && _file) ? (window._mediaDir + _file) : null);
+
+    applyCpcTypeParam(params);
 }());
 
-/* -- Game name display in the header -------------------------- */
-if (window._urlFile) {
+/* ── Affichage du nom du jeu dans le header ──────────────────── */
+if (window.JSCPC_GAME && window.JSCPC_GAME.title) {
+    document.getElementById('game-name-display').textContent = window.JSCPC_GAME.title;
+    // On laisse le <title> SEO statique de la page /jeux/*.html intact
+} else if (window._urlFile) {
     document.getElementById('game-name-display').textContent =
         window._urlFile.replace(/\.[^/.]+$/, '').replace(/[_\-]/g, ' ');
     document.title = 'JS CPC — ' + window._urlFile.replace(/\.[^/.]+$/, '');
 } else {
-    document.getElementById('game-name-display').textContent = 'Boot CPC';
-    document.title = 'JS CPC - Démarrage';
+    document.getElementById('game-name-display').textContent = jscpcT('Boot CPC');
+    document.title = jscpcT('JS CPC - Démarrage');
 }
 
-/* -------------------------------------------------------------
-   HELPERS — progress bar & status
-   ------------------------------------------------------------- */
+/* ─────────────────────────────────────────────────────────────
+   ILLUSTRATION DE CHARGEMENT
+   Si /loading/<fichier>.png existe, elle remplace l'état du moteur
+   (chargement, attente du prompt, auto-run). Sinon on garde l'overlay
+   d'origine tel quel.
+   ───────────────────────────────────────────────────────────── */
+(function setupLoadingArt() {
+    var file = window._urlFile;
+    var ov   = document.getElementById('loading-overlay');
+    // Un média externe (play.html?game=…) n'a pas d'illustration locale.
+    if (!file || !ov || window._externalMedia) return;
+    if (file.indexOf(',') !== -1) file = file.split(',')[0];
+
+    var img = new Image();
+    img.className = 'loading-art';
+    img.alt = '';
+    img.onload = function () {
+        ov.insertBefore(img, ov.firstChild);
+        ov.classList.add('has-art');
+    };
+    img.src = '/loading/' + encodeURIComponent(file) + '.png';
+}());
+
+/* ─────────────────────────────────────────────────────────────
+   HELPERS — Barre de progression & statut
+   ───────────────────────────────────────────────────────────── */
 
 /**
- * Updates the progress bar and its label.
- * @param {number} pct   Percentage (0-100).
- * @param {string} label Displayed text (HTML allowed).
+ * Met à jour la barre de progression et son libellé.
+ * @param {number} pct   Pourcentage (0-100).
+ * @param {string} label Texte affiché (HTML autorisé).
  */
 function setLoadingProgress(pct, label) {
     var bar = document.getElementById('loading-bar');
@@ -80,9 +198,9 @@ function setLoadingProgress(pct, label) {
 }
 
 /**
- * Updates the status pill in the header.
- * @param {string} text  Text to display.
- * @param {string} state CSS class: 'loading' | 'running' | 'error'.
+ * Met à jour la pastille de statut dans le header.
+ * @param {string} text  Texte à afficher.
+ * @param {string} state Classe CSS : 'loading' | 'running' | 'error'.
  */
 function setStatus(text, state) {
     var pill = document.getElementById('status-pill');
@@ -92,7 +210,7 @@ function setStatus(text, state) {
 }
 
 /**
- * Hides the loading overlay and tries to start the audio.
+ * Cache l'overlay de chargement et tente de démarrer l'audio.
  */
 function hideLoadingOverlay() {
     var ov = document.getElementById('loading-overlay');
@@ -103,23 +221,24 @@ function hideLoadingOverlay() {
     setTimeout(async function () {
         if (typeof Audio_Output   === 'undefined') return;
         if (typeof Config_Manager !== 'undefined' && !Config_Manager.soundEnabled) return;
-        try { await Audio_Output.Resume(); } catch (e) { /* silent */ }
+        try { await Audio_Output.Resume(); } catch (e) { /* silencieux */ }
     }, 300);
 }
 
-/* -------------------------------------------------------------
-   AUDIO — init on the first user gesture
-   ------------------------------------------------------------- */
-// Audio init is triggered by a click on #btn-sound (bindGameHeader) or
-// automatically through bindSoundButton() in Emulator_Setup.js.
+/* ─────────────────────────────────────────────────────────────
+   AUDIO — Init au premier geste utilisateur
+   ───────────────────────────────────────────────────────────── */
+// L'init audio est déclenchée par le clic sur #btn-sound (bindGameHeader)
+// ou automatiquement via bindSoundButton() dans Emulator_Setup.js.
+// Pas de one('click') séparé : évite la race condition double-init.
 
-/* -------------------------------------------------------------
-   MEDIA FILE LOADING VIA XHR
-   ------------------------------------------------------------- */
+/* ─────────────────────────────────────────────────────────────
+   CHARGEMENT D'UN FICHIER MÉDIA VIA XHR
+   ───────────────────────────────────────────────────────────── */
 
 /**
- * Fetches a binary file and reports the progress.
- * @param {string}   url       File URL.
+ * Récupère un fichier binaire et rapporte la progression.
+ * @param {string}   url       URL du fichier.
  * @param {Function} onSuccess Callback(Uint8Array).
  * @param {Function} onError   Callback(errorMessage).
  */
@@ -131,7 +250,9 @@ function fetchMedia(url, onSuccess, onError) {
     xhr.onprogress = function (e) {
         if (e.lengthComputable) {
             var pct = 60 + Math.round((e.loaded / e.total) * 30);
-            setLoadingProgress(pct, 'Chargement du média : <span>' + Math.round(e.loaded / 1024) + ' Ko</span>');
+            setLoadingProgress(pct, jscpcF('Chargement du média : <span>{kb} Ko</span>', {
+                kb: Math.round(e.loaded / 1024)
+            }));
         }
     };
 
@@ -139,76 +260,74 @@ function fetchMedia(url, onSuccess, onError) {
         if (xhr.status === 200 || xhr.status === 0) {
             onSuccess(new Uint8Array(xhr.response));
         } else {
-            onError('HTTP ' + xhr.status + ' lors du chargement de ' + url);
+            onError(jscpcF('HTTP {code} lors du chargement de {url}', { code: xhr.status, url: url }));
         }
     };
 
     xhr.onerror = function () {
-        onError('Impossible de charger : ' + url);
+        onError(jscpcF('Impossible de charger : {url}', { url: url }));
     };
 
     xhr.send();
 }
 
-/* -------------------------------------------------------------
-   MEDIA INSERTION INTO THE EMULATOR
-   Called after hardReset() + init delay.
-   ------------------------------------------------------------- */
+/* ─────────────────────────────────────────────────────────────
+   INSERTION DU MÉDIA DANS L'ÉMULATEUR
+   Appelée après hardReset() + délai d'init.
+   ───────────────────────────────────────────────────────────── */
 
 /**
- * Inserts the media (DSK, SNA or CPR) into the emulator.
+ * Insère le média (DSK, SNA ou CPR) dans l'émulateur.
  * @param {string}    type     'disc' | 'snap' | 'cart'.
- * @param {Uint8Array} data    File binary content.
- * @param {string}    filename File name (without path).
+ * @param {Uint8Array} data    Contenu binaire du fichier.
+ * @param {string}    filename Nom du fichier (sans chemin).
  */
 function insertMedia(type, data, filename) {
-    setLoadingProgress(95, 'Insertion du média...');
+    setLoadingProgress(95, jscpcT('Insertion du média...'));
 
     try {
         if (type === 'snap') {
-            /* -- Snapshot .SNA ------------------------------------ */
-            if (typeof SNA_Parser  === 'undefined') throw new Error('SNA_Parser unavailable');
-            if (typeof Emulator_Core !== 'undefined') {
-                Emulator_Core.pauseEmulator();
-                Emulator_Core.reset();
-            }
-            SNA_Parser.parseFile(data);
-            if (typeof Emulator_Core !== 'undefined') Emulator_Core.resumeEmulator();
+            /* ── Snapshot .SNA ──────────────────────────────────── */
+            if (typeof Snapshot_Manager === 'undefined') throw new Error(jscpcT('Snapshot_Manager non disponible'));
+            Snapshot_Manager.loadSnapshot(data);
 
         } else if (type === 'cart') {
-            /* -- Cartridge .CPR (CPC+) ---------------------------- */
+            /* ── Cartouche .CPR (CPC+) ──────────────────────────── */
             var cprPath = 'AUTOLOAD/' + filename;
             window.files          = window.files || {};
             window.files[cprPath] = data;
             window.currentCprPath = cprPath;
+
+            // Une cartouche exige une machine CPC+ : on sélectionne le modèle
+            // juste avant le reset. Le bootstrap de la page remet le sélecteur
+            // à « none » après coup, donc on ne peut pas se contenter du
+            // choix fait plus haut dans document.ready.
+            var machineSelect = document.getElementById('snapshot');
+            if (machineSelect) machineSelect.value = 'boot_6128plus';
+
             if (typeof Emulator_Core !== 'undefined') Emulator_Core.hardReset();
 
         } else {
-            /* -- Disk .DSK ---------------------------------------- */
-            if (typeof Floppy_Drive_A === 'undefined') throw new Error('Floppy_Drive_A unavailable');
-            if (typeof DSK_Parser     === 'undefined') throw new Error('DSK_Parser unavailable');
+            /* ── Disquette .DSK ─────────────────────────────────── */
+            if (typeof Floppy_Drive_A === 'undefined') throw new Error(jscpcT('Floppy_Drive_A non disponible'));
+            if (typeof DSK_Parser     === 'undefined') throw new Error(jscpcT('DSK_Parser non disponible'));
 
             Floppy_Drive_A.diskImage = DSK_Parser.parseFile(data);
 
-            // Sync the legacy UI
-            var lblDrivea = document.getElementById('drivea-filename');
-            if (lblDrivea) lblDrivea.textContent = filename;
-            var ejectDrivea = document.getElementById('drivea-eject');
-            if (ejectDrivea) {
-                ejectDrivea.classList.remove('disabled-button');
-                ejectDrivea.classList.add('button');
-            }
+            // Synchronise l'UI fantôme
+            $('#drivea-filename').text(filename);
+            $('#drivea-eject').removeClass('disabled-button').addClass('button');
 
-            // Flash the Drive A LED
+            // Flash LED Drive A
             var led = document.getElementById('drivea-led');
             if (led) {
                 led.classList.add('active');
                 setTimeout(function () { led.classList.remove('active'); }, 1000);
             }
 
-            // -- AUTO-RUN -----------------------------------------
+            // ── AUTO-RUN ─────────────────────────────────────────
             var autoRunTarget = null;
-            if (document.querySelector('#autorun-option')?.checked) {
+            if ($('#autorun-option').is(':checked')) {
                 try {
                     var fileList   = DSK_Parser.getDirectory(Floppy_Drive_A.diskImage);
                     autoRunTarget  = (typeof getAutoRunTarget === 'function')
@@ -217,208 +336,191 @@ function insertMedia(type, data, filename) {
                     if (autoRunTarget) {
                         console.log('[game.js] AutoRun → ' + autoRunTarget);
                     } else {
-                        console.warn('[game.js] AutoRun: no target found in the catalogue');
+                        console.warn('[game.js] AutoRun : aucune cible trouvée dans le catalogue');
                     }
                 } catch (e) {
-                    console.warn('[game.js] AutoRun: catalogue scan error', e);
+                    console.warn('[game.js] AutoRun : erreur scan catalogue', e);
                 }
             }
 
-            setLoadingProgress(90, 'Attente du prompt BASIC...');
+            setLoadingProgress(90, jscpcT('Attente du prompt BASIC...'));
             setTimeout(function () {
-                setLoadingProgress(98, 'Auto-Run...');
+                setLoadingProgress(98, jscpcT('Auto-Run...'));
+                // Les caractères sont injectés par AutoType, exposé sur
+                // CPC_INPUT (et non comme global `AutoType`).
                 if (autoRunTarget &&
-                    typeof CPC_INPUT !== 'undefined' &&
-                    CPC_INPUT.keyboard) {
+                    typeof CPC_INPUT !== 'undefined' && CPC_INPUT.keyboard) {
                     CPC_INPUT.keyboard.autotype('RUN"' + autoRunTarget + '\r');
+                } else if (!autoRunTarget) {
+                    console.warn('[game.js] AutoRun : automatique impossible, tapez RUN"FICHIER manuellement');
                 }
                 setTimeout(function () {
                     hideLoadingOverlay();
-                    setStatus('En cours', 'running');
+                    setStatus(jscpcT('En cours'), 'running');
                 }, 600);
             }, 2000);
 
-            return; // The overlay is handled in the setTimeout above
+            return; // L'overlay est géré dans le setTimeout ci-dessus
         }
 
-        // Snap / Cart / Boot: overlay closed quickly
-        setLoadingProgress(100, 'Démarrage...');
+        // Snap / Cart / Boot : overlay fermé rapidement
+        setLoadingProgress(100, jscpcT('Démarrage...'));
         setTimeout(function () {
             hideLoadingOverlay();
-            setStatus('En cours', 'running');
+            setStatus(jscpcT('En cours'), 'running');
         }, 400);
 
     } catch (err) {
         console.error('[game.js] insertMedia error:', err);
+        // Une erreur doit rester visible : on réaffiche l'état du moteur.
+        var ovErr = document.getElementById('loading-overlay');
+        if (ovErr) ovErr.classList.remove('has-art');
         setLoadingProgress(100, '⚠ ' + err.message);
-        setStatus('Erreur', 'error');
+        setStatus(jscpcT('Erreur'), 'error');
         setTimeout(hideLoadingOverlay, 2000);
     }
 }
 
-/* -------------------------------------------------------------
-   MAIN SEQUENCE — DOM ready
-   ------------------------------------------------------------- */
-(function () {
-    function demarrer() {
+/* ─────────────────────────────────────────────────────────────
+   SÉQUENCE PRINCIPALE — document.ready
+   ───────────────────────────────────────────────────────────── */
+$(document).ready(function () {
 
-    /* -- 1. Global initialisation ------------------------------ */
+    /* ── 1. Initialisation des globaux ───────────────────────── */
     if (typeof window.files === 'undefined') window.files = {};
 
-    /* -- 2. Detach the legacy buttons -------------------------- */
-        // Detach the generic handlers; the reset handler is rebound here.
-        // `UI_Manager.detach()` keeps the listener reference in UI_DOM.js
-        // so that it can be removed.
-        UI_Manager.detach('#button-run');
-        UI_Manager.detach('#button-step');
-        UI_Manager.detach('#button-stepover');
-        UI_Manager.detach('#button-turbo');
-        UI_Manager.detach('#checkbox-settings');
-        UI_Manager.detach('#option-panel-overlay');
-        UI_Manager.detach('#settings-close');
-
-        var boutonReset = document.getElementById('button-reset');
-        UI_Manager.detach('#button-reset');
-        if (boutonReset) {
-            boutonReset.addEventListener('click', function () {
+    /* ── 2. Neutralisation des boutons fantômes ─────────────── */
+    // Détachement des handlers génériques — le reset est rebindé via UI_Manager
+    $('#button-reset').off('click').on('click', function () {
         if (typeof Emulator_Core !== 'undefined') Emulator_Core.hardReset();
     });
-        }
+    $('#button-run').off('click');
+    $('#button-step').off('click');
+    $('#button-stepover').off('click');
+    $('#button-turbo').off('click');
+    $('#checkbox-settings').off('click');
+    $('#option-panel-overlay').off('click');
+    $('#settings-close').off('click');
 
-    // Legacy volume slider
+    // Volume slider fantôme
     if (typeof Config_Manager !== 'undefined' && typeof Config_Manager.initVolumeSlider === 'function') {
         Config_Manager.initVolumeSlider();
     }
 
-    // Legacy drives
+    // Drives fantômes
     if (typeof attachDriveEvents === 'function') {
-        try { attachDriveEvents(Floppy_Drive_B); } catch (e) { /* optional */ }
-        try { attachDriveEvents(Tape_Recorder);  } catch (e) { /* optional */ }
+        try { attachDriveEvents(Floppy_Drive_B); } catch (e) { /* optionnel */ }
+        try { attachDriveEvents(Tape_Recorder);  } catch (e) { /* optionnel */ }
     }
 
-    /* -- 3. Real header buttons ------------------------------- */
-    // Bindings moved to UI_DOM.js -> UI_Manager.bindGameHeader()
+    /* ── 3. Boutons du header RÉEL ───────────────────────────── */
+    // Bindings déplacés dans UI_DOM.js → UI_Manager.bindGameHeader()
     UI_Manager.bindGameHeader();
 
-    // Status pill sync (updated by Video_System.js)
+    /* ── Volume slider #volume-slider-ui (spécifique à game.html) ──────────
+       Config_Manager.initVolumeSlider() cible #sound-volume (cpc-blank.html)
+       et ne trouve rien ici → on bind manuellement avec resume du contexte.
+       ───────────────────────────────────────────────────────────────────── */
+    (function bindGameVolumeSlider() {
+        var slider = document.getElementById('volume-slider-ui');
+        if (!slider) return;
+
+        slider.addEventListener('input', function () {
+            var rawVol = parseFloat(this.value); // valeur brute 0–100
+
+            // 1. Réveiller le contexte audio si suspendu (premier geste utilisateur)
+            if (typeof Audio_Output !== 'undefined') {
+                if (typeof Audio_Output.Resume === 'function') {
+                    Audio_Output.Resume().catch(function () {});
+                }
+            }
+
+            // 2. Synchroniser Config_Manager (applique la courbe log et met à jour Audio_Output.k)
+            if (typeof Config_Manager !== 'undefined') {
+                if (typeof Config_Manager.setVolume === 'function') {
+                    Config_Manager.setVolume(rawVol); // setVolume attend 0–100
+                } else {
+                    // Fallback : appliquer la courbe manuellement
+                    var normalized = Math.pow(rawVol / 100, 2);
+                    Config_Manager.volume = normalized;
+                    if (typeof Audio_Output !== 'undefined') Audio_Output.k = normalized;
+                }
+            }
+        });
+    }());
+
+    // Synchronisation de la pastille de statut (mis à jour par Video_System.js)
     var _lastStatus = '';
     setInterval(function () {
-            var s = document.getElementById('status')?.textContent;
+        var s = $('#status').text();
         if (s && s !== _lastStatus) {
             _lastStatus = s;
             var stateClass = 'loading';
-            if (s === 'Running' || s === 'En cours') stateClass = 'running';
-            else if (s.toLowerCase().indexOf('erreur') >= 0) stateClass = 'error';
-            else if (s === 'Prêt')                           stateClass = 'running';
-                var pilule = document.getElementById('status-pill');
-                if (pilule) pilule.className = 'status-pill ' + stateClass;
+            if (s === 'Running' || s === jscpcT('En cours')) stateClass = 'running';
+            else if (s.toLowerCase().indexOf(jscpcT('erreur')) >= 0) stateClass = 'error';
+            else if (s === jscpcT('Prêt'))                   stateClass = 'running';
+            $('#status-pill').attr('class', 'status-pill ' + stateClass);
         }
     }, 300);
 
-    /* -- 4. ROM loading ---------------------------------------- */
-    var ROM_PATH   = 'ROM/';
-    var lang       = (typeof getCookie === 'function') ? getCookie('firmware') : null;
-    if (lang !== 'english' && lang !== 'french' && lang !== 'spanish') lang = 'english';
+    /* ── 4. Attente du boot (bootstrap partagé) ────────────────
+       Les ROMs sont chargées par AppMain.loadInitialRoms() dans
+       Emulator_Setup.js. La page ne doit PAS recharger les ROMs ni
+       relancer hardReset() en parallèle : ce second reset tombe parfois
+       après l'insertion du média, appelle keyboard.init() (qui vide la
+       file AutoType) et relance le BASIC — l'AutoRun « RUN"FICHIER »
+       n'est alors jamais tapé. On attend donc que le bootstrap ait fini.
+       ───────────────────────────────────────────────────────── */
+    setLoadingProgress(20, jscpcT('Chargement des ROMs...'));
+    setStatus(jscpcT('Chargement...'), 'loading');
 
     /**
-     * Returns the list of ROMs to load for the given model and language.
-     * @param {string} machine  Boot identifier (e.g. 'boot_cpc6128').
-     * @param {string} l        Language ('english' | 'french' | 'spanish').
-     * @returns {string[]}
+     * Appelle cb() dès que le bootstrap partagé a démarré le Z80
+     * (ROMs chargées + hardReset + resume terminés).
+     * @param {Function} cb Callback.
      */
-    function getRoms(machine, l) {
-        var p = ROM_PATH + l + '/';
-        switch (machine) {
-            case 'boot_cpc464':
-            case 'boot_464plus':  return [p + '464.ROM',  p + 'BASIC1-0.ROM', ROM_PATH + 'AMSDOS_0.5.ROM'];
-            case 'boot_cpc664':   return [p + '664.ROM',  p + 'BASIC1-1.ROM', ROM_PATH + 'AMSDOS_0.5.ROM'];
-            case 'boot_6128plus':
-            case 'boot_cpc6128':
-            default:              return [p + '6128.ROM', p + 'BASIC1-1.ROM', ROM_PATH + 'AMSDOS_0.5.ROM'];
-        }
-    }
-
-    var machineVal = (window._urlType === 'cart') ? 'boot_6128plus' : 'boot_cpc6128';
-        if (window._urlType === 'cart') {
-            var selecteurMachine = document.getElementById('snapshot');
-            if (selecteurMachine) {
-                selecteurMachine.value = 'boot_6128plus';
-                selecteurMachine.dispatchEvent(new Event('change'));
+    function whenEmulatorRunning(cb) {
+        var waited = 0;
+        var timer  = setInterval(function () {
+            waited += 100;
+            var running = (typeof Emulator_Core !== 'undefined') && !Emulator_Core.isPaused;
+            if (running || waited >= 20000) {
+                clearInterval(timer);
+                setLoadingProgress(55, jscpcT('Démarrage du Z80...'));
+                setStatus(jscpcT('Démarrage...'), 'loading');
+                cb();
             }
+        }, 100);
+    }
+
+    whenEmulatorRunning(function () {
+        /* ── 5. Chargement & insertion du média ─────────────────── */
+        if (window._fullPath) {
+            setLoadingProgress(60, jscpcF('Chargement : <span>{file}</span>', { file: window._urlFile }));
+            fetchMedia(
+                window._fullPath,
+                function (data) {
+                    setTimeout(function () {
+                        insertMedia(window._urlType, data, window._urlFile);
+                    }, 800);
+                },
+                function (errMsg) {
+                    console.error('[game.js] Erreur média :', errMsg);
+                    setLoadingProgress(100, '⚠ ' + errMsg);
+                    setStatus(jscpcT('Erreur média'), 'error');
+                    setTimeout(function () {
+                        hideLoadingOverlay();
+                        setStatus(jscpcT('Boot BASIC'), 'running');
+                    }, 2500);
+                }
+            );
+        } else {
+            // Pas de fichier → boot BASIC standard
+            setTimeout(function () {
+                hideLoadingOverlay();
+                setStatus(jscpcT('Prêt'), 'running');
+            }, 1200);
         }
+    });
 
-    var romList    = getRoms(machineVal, lang);
-    var romsLoaded = 0;
-
-    setLoadingProgress(5, 'Chargement des ROMs...');
-    setStatus('Chargement ROMs...', 'loading');
-
-    function loadRom(path, cb) {
-        var xhr          = new XMLHttpRequest();
-        xhr.open('GET', path, true);
-        xhr.responseType = 'arraybuffer';
-        xhr.onload  = function () {
-            if (xhr.status === 200 || xhr.status === 0) {
-                window.files[path] = new Uint8Array(xhr.response);
-            }
-            cb();
-        };
-        xhr.onerror = function () { cb(); };
-        xhr.send();
-    }
-
-    function onRomLoaded() {
-        romsLoaded++;
-        var pct = Math.round((romsLoaded / romList.length) * 50);
-        setLoadingProgress(pct, 'ROM ' + romsLoaded + '/' + romList.length + ' chargée...');
-
-        if (romsLoaded >= romList.length) {
-            setLoadingProgress(55, 'Démarrage du Z80...');
-            setStatus('Démarrage...', 'loading');
-
-            Emulator_Core.hardReset();
-
-            /* -- 5. Media loading & insertion --------------------- */
-            if (window._fullPath) {
-                setLoadingProgress(60, 'Chargement : <span>' + window._urlFile + '</span>');
-                fetchMedia(
-                    window._fullPath,
-                    function (data) {
-                        setTimeout(function () {
-                            insertMedia(window._urlType, data, window._urlFile);
-                        }, 800);
-                    },
-                    function (errMsg) {
-                        console.error('[game.js] Media error:', errMsg);
-                        setLoadingProgress(100, '⚠ ' + errMsg);
-                        setStatus('Erreur média', 'error');
-                        setTimeout(function () {
-                            hideLoadingOverlay();
-                            setStatus('Boot BASIC', 'running');
-                        }, 2500);
-                    }
-                );
-            } else {
-                // No file -> standard BASIC boot
-                setTimeout(function () {
-                    hideLoadingOverlay();
-                    setStatus('Prêt', 'running');
-                }, 1200);
-            }
-        }
-    }
-
-    for (var i = 0; i < romList.length; i++) {
-        loadRom(romList[i], onRomLoaded);
-    }
-
-    };
-
-    // Replacement for `$(document).ready(fn)`.
-    // `demarrer` is declared inside the IIFE, so the guard is placed here too.
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', demarrer, { once: true });
-    } else {
-        demarrer();
-    }
-})();
+}); // fin document.ready

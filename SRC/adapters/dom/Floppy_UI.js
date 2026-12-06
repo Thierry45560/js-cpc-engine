@@ -95,7 +95,8 @@ function createBlankDSK() {
  * @returns {void}
  */
 function mountBlankDSK(drive, filenameLbl, ejectId) {
-    let name = prompt("Nom de la nouvelle disquette :", "ma_disquette");
+    const tr = window.jscpcT || (s => s);
+    let name = prompt(tr("Nom de la nouvelle disquette :"), tr("ma_disquette"));
     if (name === null) return;
     if (!name.toLowerCase().endsWith(".dsk")) name += ".dsk";
 
@@ -246,6 +247,20 @@ function handleDiskUpload(file, drive, labelId, ejectId, displayId) {
 }
 
 /**
+ * Escapes a file name before it is inserted into the directory listing HTML.
+ * AMSDOS names may contain `<`, `>` or `&`, which would otherwise be parsed
+ * as markup and break the listing.
+ *
+ * @param {string} value - Raw file name or type label.
+ * @returns {string} HTML-safe text.
+ */
+function escapeCatalogText(value) {
+    return String(value).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+}
+
+/**
  * Renders the AMSDOS directory of a mounted disk inside a DOM container.
  * Hides the container when no disk is inserted or the directory is empty.
  *
@@ -270,8 +285,8 @@ function updateDiskDisplay(drive, containerId) {
     const html = fileList.map(f => `
         <div class="tape-prog-item">
             <i class="fas fa-file-code" style="font-size:10px; opacity:0.6"></i>
-            <span class="prog-name">${f.name}</span>
-            <span class="prog-type" style="background:#444">${f.type}</span>
+            <span class="prog-name">${escapeCatalogText(f.name)}</span>
+            <span class="prog-type" style="background:#444">${escapeCatalogText(f.type)}</span>
         </div>
     `).join('');
 

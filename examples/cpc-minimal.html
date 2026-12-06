@@ -7,10 +7,10 @@
 ║                                                                              ║
 ║  QUICK START                                                                 ║
 ║  ──────────                                                                  ║
-║  1. Place your ROM files in the correct folder (see ROM section below).     ║
+║  1. Place your ROM files in ROM/ at the repo root (see ROM section below). ║
 ║  2. Start a local HTTP server to avoid CORS errors (see CORS section below).║
 ║  3. Edit the CONFIG section to customise the emulated machine.              ║
-║  4. Open http://localhost:8000/cpc-minimal.html in Chrome 113+ or any       ║
+║  4. Open http://localhost:8000/examples/cpc-minimal.html in Chrome 113+ or any       ║
 ║     modern browser, click RUN, load a .DSK file and enjoy!                  ║
 ╚══════════════════════════════════════════════════════════════════════════════╝
 
@@ -22,23 +22,21 @@
 │                                                                              │
 │  Expected folder structure:                                                  │
 │                                                                              │
-│    /roms/                                                                    │
-│      ├── cpc464/                                                             │
-│      │     ├── os464.rom       ← CPC 464 firmware (OS)                      │
-│      │     └── basic464.rom    ← CPC 464 BASIC ROM                          │
-│      ├── cpc6128/                                                            │
-│      │     ├── os6128.rom      ← CPC 6128 firmware (OS)                     │
-│      │     └── basic6128.rom   ← CPC 6128 BASIC ROM (+ AMSDOS)              │
-│      └── plus/                                                               │
-│            ├── asic6128plus.rom ← CPC 6128+ ASIC ROM                        │
-│            └── basic6128plus.rom                                             │
+│    ROM/                                                                      │
+│      ├── english/                                                                │
+│      │     464.ROM  664.ROM  6128.ROM  BASIC1-0.ROM  BASIC1-1.ROM           │
+│      │     CPC_PLUS.CPR   ← cartouche système du CPC+ (v4)                  │
+│      ├── french/     mêmes fichiers, CPC_PLUS.CPR français (f4)             │
+│      ├── spanish/    mêmes fichiers, CPC_PLUS.CPR espagnol (s4)             │
+│      ├── 6128P.ROM        ← OS du CPC+ (racine, commun aux langues)         │
+│      └── AMSDOS_0.5.ROM  AMSDOS_0.7.ROM   (AMSDOS, 0.5 pour CPC, 0.7 CP+)   │
 │                                                                              │
 │  ROM files are NOT included in this repository for copyright reasons.       │
 │  You can find them by searching for "Amstrad CPC ROMs" — Amstrad/Sky        │
 │  released the original ROMs as freeware for personal non-commercial use.    │
 │                                                                              │
-│  The actual ROM paths are configured in js/core/memory/RomLoader.js.        │
-│  Edit that file if your ROMs live in a different directory.                 │
+│  The folder is set by ROM_PATH in SRC/core/memory/RomLoader.js.              │
+│  It is relative to the page: the <base> tag above points it to the repo.     │
 └─────────────────────────────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -52,24 +50,26 @@
 │  Solution — run a local HTTP server from the project root folder:           │
 │                                                                              │
 │    Python 3 (recommended, built-in):                                        │
-│      cd /path/to/jscpc                                                       │
+│      cd /path/to/js-cpc-engine                                                       │
 │      python -m http.server 8000                                              │
-│      → open http://localhost:8000/cpc-minimal.html                          │
+│      → open http://localhost:8000/examples/cpc-minimal.html                          │
 │                                                                              │
 │    Python 2 (legacy):                                                        │
 │      python -m SimpleHTTPServer 8000                                         │
 │                                                                              │
 │    Node.js (npx, no install required):                                       │
 │      npx serve .                                                             │
-│      → open http://localhost:3000/cpc-minimal.html                          │
+│      → open http://localhost:3000/examples/cpc-minimal.html                          │
 │                                                                              │
 │    VS Code users:                                                            │
-│      Install the "Live Server" extension, right-click cpc-minimal.html      │
+│      Install the "Live Server" extension, right-click examples/cpc-minimal.html      │
 │      and choose "Open with Live Server".                                     │
 └─────────────────────────────────────────────────────────────────────────────┘
 -->
 <html lang="en">
 <head>
+    <!-- Page servie depuis la racine du dépôt : SRC/ et ROM/ sont résolus là. -->
+    <base href="../">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>JS CPC — Amstrad Emulator</title>
@@ -88,41 +88,41 @@
           integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA=="
           crossorigin="anonymous" referrerpolicy="no-referrer" />
 
-    <script src="libs/inflate.js"></script>
-    <script src="libs/jszip.min.js"></script>
+    <script src="SRC/libs/inflate.js"></script>
+    <script src="SRC/libs/jszip.min.js"></script>
 
-    <script src="tools/Tools_Formatters.js"></script>
-    <script src="tools/ZipTools.js"></script>
-    <script src="adapters/graphics/WebGPURenderer.js"></script>
-    <script src="adapters/graphics/Canvas2DRenderer.js"></script>
-    <script src="adapters/graphics/RendererFactory.js"></script>
-    <script src="adapters/graphics/RendererBridge.js"></script>
-    <script src="adapters/webaudio/WebAudioHost.js"></script>
-    <script src="adapters/dom/UI_DOM.js"></script>
-    <script src="adapters/dom/Floppy_UI.js"></script>
-    <script src="core/cpu/Z80.js"></script>
-    <script src="core/memory/Memory.js"></script>
-    <script src="core/memory/RomLoader.js"></script>
-    <script src="core/system/PPI_8255.js"></script>
-    <script src="core/audio/AY38910.js"></script>
-    <script src="core/video/MC6845.js"></script>
-    <script src="core/video/ASIC.js"></script>
-    <script src="core/video/GateArray.js"></script>
-    <script src="core/video/Display.js"></script>
-    <script src="core/peripherals/cpc-keyboard-map.js"></script>
-    <script src="core/peripherals/Keyboard.js"></script>
-    <script src="core/peripherals/Printer.js"></script>
-    <script src="core/peripherals/DSK_Parser.js"></script>
-    <script src="core/peripherals/FDC_Controller.js"></script>
-    <script src="core/peripherals/Tape.js"></script>
-    <script src="core/peripherals/Snapshot.js"></script>
-    <script src="core/peripherals/Cartouche.js"></script>
-    <script src="core/bus/IO_Bus.js"></script>
-    <script src="core/bus/CPC_Bus.js"></script>
-    <script src="core/system/Config.js"></script>
-    <script src="core/system/Emulator_Core.js"></script>
-    <script src="core/system/Emulator_Setup.js"></script>
-    <script src="ui/pages/cpc-blank.js"></script>
+    <script src="SRC/tools/Tools_Formatters.js"></script>
+    <script src="SRC/tools/ZipTools.js"></script>
+    <script src="SRC/adapters/graphics/WebGPURenderer.js"></script>
+    <script src="SRC/adapters/graphics/Canvas2DRenderer.js"></script>
+    <script src="SRC/adapters/graphics/RendererFactory.js"></script>
+    <script src="SRC/adapters/graphics/RendererBridge.js"></script>
+    <script src="SRC/adapters/webaudio/WebAudioHost.js"></script>
+    <script src="SRC/adapters/dom/UI_DOM.js"></script>
+    <script src="SRC/adapters/dom/Floppy_UI.js"></script>
+    <script src="SRC/core/cpu/Z80.js"></script>
+    <script src="SRC/core/memory/Memory.js"></script>
+    <script src="SRC/core/memory/RomLoader.js"></script>
+    <script src="SRC/core/system/PPI_8255.js"></script>
+    <script src="SRC/core/audio/AY38910.js"></script>
+    <script src="SRC/core/video/MC6845.js"></script>
+    <script src="SRC/core/video/ASIC.js"></script>
+    <script src="SRC/core/video/GateArray.js"></script>
+    <script src="SRC/core/video/Display.js"></script>
+    <script src="SRC/core/peripherals/cpc-keyboard-map.js"></script>
+    <script src="SRC/core/peripherals/Keyboard.js"></script>
+    <script src="SRC/core/peripherals/Printer.js"></script>
+    <script src="SRC/core/peripherals/DSK_Parser.js"></script>
+    <script src="SRC/core/peripherals/FDC_Controller.js"></script>
+    <script src="SRC/core/peripherals/Tape.js"></script>
+    <script src="SRC/core/peripherals/Snapshot.js"></script>
+    <script src="SRC/core/peripherals/Cartouche.js"></script>
+    <script src="SRC/core/bus/IO_Bus.js"></script>
+    <script src="SRC/core/bus/CPC_Bus.js"></script>
+    <script src="SRC/core/system/Config.js"></script>
+    <script src="SRC/core/system/Emulator_Core.js"></script>
+    <script src="SRC/core/system/Emulator_Setup.js"></script>
+    <script src="SRC/ui/pages/cpc-blank.js"></script>
 
     <!-- ═══════════════════════════════════════════════════════════════════════
          ██████████████████████████████████████████████████████████████████████

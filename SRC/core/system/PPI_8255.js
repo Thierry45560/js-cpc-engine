@@ -232,13 +232,21 @@ const PPI_8255 = {
      * Writes to Port C.
      * Upper nibble write (dirCLower=0): updates PSG mode bits and cassette motor relay.
      * Lower nibble write (dirCUpper=0): updates the selected keyboard row (bits 3:0).
+     *
+     * The motor relay is only notified when bit 4 actually changes. The firmware
+     * rewrites Port C on every keyboard-matrix scan (hundreds of times per
+     * second, more while a key is held); the relay is idempotent, but its UI
+     * side-effects are not free, and they have no business running per scan.
+     *
      * @param {number} data - 8-bit value.
      */
     writePortC(data) {
         if (this.dirCLower === 0) {
+            const previousRelay = (this.portC >>> 4) & 1;
+            const relay         = (data >>> 4) & 1;
             this.portC = (data & 0xF0) | (this.portC & 0x0F);
             this._writePsg(this.portA);
-            this._setMotorRelay((data >>> 4) & 1);
+            if (relay !== previousRelay) this._setMotorRelay(relay);
         }
         if (this.dirCUpper === 0) {
             this.portC = (this.portC & 0xF0) | (data & 0x0F);

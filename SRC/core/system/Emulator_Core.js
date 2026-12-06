@@ -243,7 +243,10 @@ const Emulator_Core = {
 
         if ((t & 7) === 0) {
           tape.tick();
-          if (!cfg.turboMode) audio.executeTicks();
+          // `soundEnabled` is tested here rather than inside the audio driver:
+          // the call happens 125 000 times per emulated second, and an extra
+          // call just to read a flag is pure overhead.
+          if (!cfg.turboMode && cfg.soundEnabled) audio.executeTicks();
         }
 
         t++;
@@ -267,7 +270,7 @@ const Emulator_Core = {
 
         if ((t & 7) === 0) {
           tape.tick();
-          if (!cfg.turboMode) audio.executeTicks();
+          if (!cfg.turboMode && cfg.soundEnabled) audio.executeTicks();
         }
 
         dma.tick();
@@ -431,7 +434,10 @@ const Emulator_Core = {
       case "boot_cpc664":   Machine_Type = 1; break;
       case "boot_cpc6128":  Machine_Type = 2; break;
       case "boot_464plus":  Machine_Type = hasCprCartridge ? 5 : 0; break;
-      case "boot_6128plus": Machine_Type = hasCprCartridge ? 4 : 2; break;
+      // The 6128+ has no internal firmware: it always boots from the system
+      // cartridge (see getSystemCartPath()), so it stays a CPC+ even when no
+      // game cartridge is mounted.
+      case "boot_6128plus": Machine_Type = 4; break;
       default:
         if (!isBootMode) Machine_Type = 2;
         break;
@@ -449,12 +455,19 @@ const Emulator_Core = {
 
     this.reset();
 
-    if (Machine_Type === 2) {
-      const type1 = document.querySelector("input[type=radio][name=crtc][value=type1]");
-      if (type1) type1.checked = true;
-    } else if (Machine_Type >= 4) {
-      const type3 = document.querySelector("input[type=radio][name=crtc][value=type3]");
-      if (type3) type3.checked = true;
+    // The machine's own CRTC is only a default: once the user has picked a
+    // variant (a `crtc` cookie exists), a hard reset must keep that choice
+    // instead of silently falling back to the 6128 default. CPC+ models are
+    // the exception — their ASIC only works with CRTC type 3.
+    const keepSavedCrtc = Config_Manager.crtcSaved && Machine_Type < 4;
+    if (!keepSavedCrtc) {
+      if (Machine_Type === 2) {
+        const type1 = document.querySelector("input[type=radio][name=crtc][value=type1]");
+        if (type1) type1.checked = true;
+      } else if (Machine_Type >= 4) {
+        const type3 = document.querySelector("input[type=radio][name=crtc][value=type3]");
+        if (type3) type3.checked = true;
+      }
     }
 
     Config_Manager.applyConfiguration();
@@ -462,16 +475,35 @@ const Emulator_Core = {
     if (Machine_Type >= 4) {
       const cprPath = (window.currentCprPath && window.files?.[window.currentCprPath])
         ? window.currentCprPath
-        : "ROM/CPC_PLUS.CPR";
+        : (typeof getSystemCartPath === "function"
+          ? getSystemCartPath(Config_Manager?.language)
+          : "ROM/english/CPC_PLUS.CPR");
 
       if (window.files?.[cprPath]) {
         CPR_Parser.parseFile(window.files[cprPath]);
         ROM_Manager.selectAsicRom(0);
-        ROM_Manager.selectRom(1);
+        // Power-on default: logical ROM 0 maps to cartridge page 1 (BASIC).
+        ROM_Manager.selectRom(0);
       } else {
         console.error(`[hardReset] CPC+ - CPR not found: ${cprPath}`);
       }
     } else {
+      // Leaving a CPC+ model leaves the cartridge page 0 as the active lower
+      // ROM (selectAsicRom). Re-arming only the upper ROMs then kept the
+      // machine executing the cartridge OS with the classic BASIC/AMSDOS: it
+      // locked up, and a reset did not help because reset() never restores the
+      // lower ROM. Re-inject the firmware of the selected model from the images
+      // already cached in `window.files` (the short-circuit paths do not reload
+      // them), which also covers switching straight from one classic model to
+      // another.
+      // Snapshots keep the ROMs they were saved with, so only machine boots
+      // re-arm the firmware images.
+      if (isBootMode && typeof getRomListForMachine === "function" && typeof _injectRom === "function") {
+        for (const path of getRomListForMachine(val, Config_Manager?.language)) {
+          const data = window.files?.[path];
+          if (data) _injectRom(path, data);
+        }
+      }
       ROM_Manager.loadROMs();
     }
 

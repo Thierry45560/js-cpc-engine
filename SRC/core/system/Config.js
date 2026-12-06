@@ -39,8 +39,18 @@ const Config_Manager = {
   monitorPalette:      null,
   /** @type {Function|null} Audio mixing function: Audio_Output.Mono or Audio_Output.Stereo. */
   audioOutputFunction: null,
-  /** @type {boolean|null} 512 KB RAM expansion present. */
+  /** @type {boolean|null} RAM expansion present (512 KB or 4 MB). */
   ramExpansion:        null,
+  /** @type {number|null} Installed expansion size in KB (0 / 512 / 4096). */
+  ramSizeKB:           null,
+  /** @type {string|null} Active CRTC variant: "type0" | "type1" | "type2" | "type3". */
+  crtcType:            null,
+  /**
+   * @type {boolean} True when the CRTC variant comes from a `crtc` cookie
+   * (an explicit user choice) rather than from a machine default. Hard reset
+   * and machine boot read it to avoid overwriting the saved choice.
+   */
+  crtcSaved:           false,
 
   // ---------------------------------------------------------------------------
   // Lifecycle
@@ -56,7 +66,21 @@ const Config_Manager = {
     Floppy_Drive_B.MediaIn = true;
     Floppy_Drive_A.ready   = true;
     this.loadConfiguration();
+    this.initRamOptions();
     this.applyConfiguration();
+  },
+
+  /**
+   * Keeps the two RAM expansion checkboxes mutually exclusive: the CPC has
+   * either 512 KB or 4 MB, never both. Ticking one clears the other.
+   * Does nothing on pages that only expose #ram-option.
+   */
+  initRamOptions() {
+    const ram  = document.querySelector("#ram-option");
+    const ram4 = document.querySelector("#ram4-option");
+    if (!ram || !ram4) return;
+    ram.addEventListener("change",  () => { if (ram.checked)  ram4.checked = false; });
+    ram4.addEventListener("change", () => { if (ram4.checked) ram.checked  = false; });
   },
 
   // ---------------------------------------------------------------------------
@@ -77,7 +101,12 @@ const Config_Manager = {
     setCookie("crtc",     radio("crtc"),     365);
     setCookie("floppy",   coche("#floppy-option"), 365);
     setCookie("tape",     coche("#tape-option"),   365);
-    setCookie("ram",      coche("#ram-option"),    365);
+    // Only one expansion can be installed: "ram" is true for the 512 KB option
+    // alone, "ram4" for the 4 MB one. Pages that predate the 4 MB control only
+    // expose #ram-option and therefore always store the 512 KB choice.
+    const ramKB = coche("#ram4-option") ? 4096 : (coche("#ram-option") ? 512 : 0);
+    setCookie("ram",      ramKB === 512,  365);
+    setCookie("ram4",     ramKB === 4096, 365);
     setCookie("sound",    Config_Manager.soundEnabled, 365);
   },
 
@@ -105,6 +134,10 @@ const Config_Manager = {
       const detectedLayout = CPC_INPUT.detectLayoutFromNavigatorLanguage();
       val = ({ US: "english", FR: "french", ES: "spanish" })[detectedLayout];
     }
+    // The resolved choice is the single source of truth for the firmware: ROM
+    // loading (`AppMain.loadInitialRoms`) and AutoType both read it, so a panel
+    // without a firmware radio cannot leave them out of sync.
+    this.language = val;
     cocher(`input[type=radio][name=firmware][value=${val}]`);
 
     val = getCookie("monitor");
@@ -116,15 +149,20 @@ const Config_Manager = {
     cocher(`input[type=radio][name=audio][value=${val}]`);
 
     val = getCookie("crtc");
-    if (!["type0", "type1", "type2", "type3"].includes(val)) val = "type1";
+    this.crtcSaved = ["type0", "type1", "type2", "type3"].includes(val);
+    if (!this.crtcSaved) val = "type1";
+    this.crtcType = val;
     cocher(`input[type=radio][name=crtc][value=${val}]`);
 
     const floppy = document.querySelector("#floppy-option");
     const tape   = document.querySelector("#tape-option");
     const ram    = document.querySelector("#ram-option");
+    const ram4   = document.querySelector("#ram4-option");
     if (floppy) floppy.checked = getCookie("floppy") === "true";
     if (tape)   tape.checked   = getCookie("tape")   === "true";
     if (ram)    ram.checked    = getCookie("ram")    === "true";
+    if (ram4)   ram4.checked   = getCookie("ram4")   === "true";
+    if (ram4?.checked && ram) ram.checked = false;
   },
 
   /**
@@ -136,7 +174,7 @@ const Config_Manager = {
    *   - Audio mixing mode (mono / stereo)
    *   - CRTC type (0–3) via polymorphic dispatch
    *   - Drive B and tape recorder visibility
-   *   - 512 KB RAM expansion flag
+   *   - RAM expansion size (none / 512 KB / 4 MB)
    */
   applyConfiguration() {
     const radio = (name) => document.querySelector(`input[type=radio][name=${name}]:checked`)?.value;
@@ -147,7 +185,9 @@ const Config_Manager = {
     this.brandId   = brandMap[brand];
     if (this.brandId === undefined) alert("[Error] default case triggered in config_update()");
 
-    const firmware = radio("firmware");
+    // Fall back to the choice resolved by `loadConfiguration()` when the panel
+    // has no firmware radio: the keyboard layout follows the same value.
+    const firmware = radio("firmware") || this.language;
     if (["english", "french", "spanish"].includes(firmware)) {
       // Firmware active before the change.
       // Read before overwriting `this.language`, otherwise the comparison
@@ -188,13 +228,17 @@ const Config_Manager = {
     const audio    = radio("audio");
     this.audioOutputFunction = audioMap[audio];
     if (!this.audioOutputFunction) alert("[Error] default case triggered in config_update()");
+    // `executeTicks()` mixes inline at 125 kHz and reads this boolean instead
+    // of calling `audioOutputFunction` on every PSG tick.
+    Audio_Output.stereo = (audio === "stereo");
 
     const crtcMap = {
       type0: CRTC_Type0, type1: CRTC_Type1,
       type2: CRTC_Type2, type3: CRTC_Type3,
     };
-    const crtcType = radio("crtc");
+    const crtcType = radio("crtc") || this.crtcType;
     if (crtcMap[crtcType]) {
+      this.crtcType = crtcType;
       CRTC_Manager.P(crtcMap[crtcType]);
     } else {
       alert("[Error] default case triggered in config_update()");
@@ -221,7 +265,14 @@ const Config_Manager = {
       if (t) t.style.display = 'none';
     }
 
-    this.ramExpansion = document.querySelector("#ram-option")?.checked ?? false;
+    // A single choice, expressed by two exclusive checkboxes.
+    const ram512 = document.querySelector("#ram-option");
+    const ram4   = document.querySelector("#ram4-option");
+    this.ramSizeKB    = ram4?.checked ? 4096 : (ram512?.checked ? 512 : 0);
+    this.ramExpansion = this.ramSizeKB > 0;
+    if (ram512) ram512.checked = this.ramSizeKB === 512;
+    if (ram4)   ram4.checked   = this.ramSizeKB === 4096;
+    Memory_Manager.ramSizeKB    = this.ramSizeKB;
     Memory_Manager.ramExpansion = this.ramExpansion;
     ROM_Manager.ramExpansion    = this.ramExpansion;
     this.updateMemoryConfig();

@@ -215,15 +215,26 @@ const AppMain = {
    * hardReset() is called.
    */
   loadInitialRoms() {
-    let lang = (typeof getCookie === "function") ? getCookie("firmware") : null;
-    if (!["english", "french", "spanish"].includes(lang)) lang = "english";
+    // Use the firmware chosen by `Config_Manager` (cookie, or the language
+    // detected from the browser): the keyboard layout is derived from that same
+    // choice, so loading the ROMs from the raw cookie alone booted an English
+    // ROM with a French AZERTY layout (AutoRun then typed "RUN3...").
+    let lang = (typeof Config_Manager !== "undefined") ? Config_Manager.language : null;
+    if (!["english", "french", "spanish"].includes(lang)) {
+      lang = (typeof getCookie === "function") ? getCookie("firmware") : null;
+    }
+    if (!["english", "french", "spanish"].includes(lang)) {
+      const detectedLayout = CPC_INPUT.detectLayoutFromNavigatorLanguage();
+      lang = ({ US: "english", FR: "french", ES: "spanish" })[detectedLayout] || "english";
+    }
 
     const selecteur = document.querySelector("#snapshot");
     let machine = selecteur?.value || "boot_cpc6128";
     if (!machine || machine === "none") machine = "boot_cpc6128";
     if (selecteur) selecteur.value = machine;
 
-    if (typeof DEFAULT_CRTC !== "undefined" && DEFAULT_CRTC[machine]) {
+    // Same rule as hardReset(): a saved CRTC choice wins over the machine default.
+    if (!Config_Manager.crtcSaved && typeof DEFAULT_CRTC !== "undefined" && DEFAULT_CRTC[machine]) {
       const crtcVal = DEFAULT_CRTC[machine];
       const radio = document.querySelector("input[type=radio][name=crtc][value=" + crtcVal + "]");
       if (radio) radio.checked = true;
@@ -236,21 +247,54 @@ const AppMain = {
     const filesToLoad = (typeof getRomListForMachine === "function")
       ? getRomListForMachine(machine, lang) : [];
 
+    // A CPC+ has no internal firmware: hardReset() boots it from the system
+    // cartridge, which it reads from `window.files` under this exact key.
+    // Only the machine-selector handler used to fetch it, so a boot through
+    // ?cpctype=4 (or any page load already set to a Plus model) started a
+    // 6128 instead, with "CPR not found" in the console. A CPR is not a ROM,
+    // so it must not go through loadRomFile() (which would inject it as the
+    // lower ROM).
+    const CPR_PATH = (typeof getSystemCartPath === "function")
+      ? getSystemCartPath(lang) : "ROM/english/CPC_PLUS.CPR";
+    const needsCpr = (machine === "boot_6128plus" || machine === "boot_464plus")
+      && !window.files?.[CPR_PATH];
+
     const barre = document.querySelector("#status");
     if (barre) barre.textContent = "Loading ROMs…";
+    const total = filesToLoad.length + (needsCpr ? 1 : 0);
     let loaded = 0;
 
     function onRomLoaded() {
       loaded++;
-      if (loaded >= filesToLoad.length) {
+      if (loaded >= total) {
         const b = document.querySelector("#status");
         if (b) b.textContent = "Starting…";
         Emulator_Core.hardReset();
       }
     }
 
+    if (needsCpr) {
+      window.files = window.files || {};
+      const req = new XMLHttpRequest();
+      req.open("GET", CPR_PATH, true);
+      req.responseType = "arraybuffer";
+      req.onload = function () {
+        if (req.status === 200 || req.status === 0) {
+          window.files[CPR_PATH] = new Uint8Array(req.response);
+        } else {
+          console.error(`[loadInitialRoms] CPR load failed: ${CPR_PATH} (HTTP ${req.status})`);
+        }
+        onRomLoaded();
+      };
+      req.onerror = function () {
+        console.error(`[loadInitialRoms] Network error: ${CPR_PATH}`);
+        onRomLoaded();
+      };
+      req.send();
+    }
+
     if (filesToLoad.length === 0) {
-      Emulator_Core.hardReset();
+      if (!needsCpr) Emulator_Core.hardReset();
     } else {
       filesToLoad.forEach(path => loadRomFile(path, onRomLoaded));
     }
@@ -268,6 +312,10 @@ const AppMain = {
     UI_Manager.init();
 
     if (!AppMain.checkCompatibility()) return;
+
+    // Filters need the WebGPU shader: the selector stays disabled until the
+    // asynchronous upgrade below either succeeds or definitively fails.
+    _syncFilterSelector("pending");
 
     window.statusElement = document.getElementById("status");
     Floppy_Drive_A.ledElement    = document.getElementById("drivea-led");
@@ -308,6 +356,8 @@ const AppMain = {
     //
     if (typeof WebGPURenderer !== "undefined" && navigator.gpu) {
         _installWebGPUAsync();
+    } else {
+        _syncFilterSelector("canvas2d");
     }
     };
 
@@ -322,6 +372,63 @@ const AppMain = {
 
 
 // ---------------------------------------------------------------------------
+// _syncFilterSelector — video filter selector state
+// ---------------------------------------------------------------------------
+
+/**
+ * Reflects the active rendering backend on the page's video-filter selector.
+ *
+ * The selector (`#btn-filter`) is present on game.html, the generated
+ * jeux/*.html pages and cpc-blank.html. Post-processing filters live in the
+ * WebGPU fragment shader, so the control is disabled and explained when the
+ * emulator falls back to Canvas 2D.
+ *
+ * @param {"pending"|"webgpu"|"canvas2d"} state - Backend selected at boot.
+ * @returns {void}
+ */
+function _syncFilterSelector(state) {
+    const select = document.getElementById("btn-filter");
+    if (!select) return;
+
+    const noticeId = "filter-notice";
+    const notice   = document.getElementById(noticeId);
+
+    if (state === "webgpu") {
+        select.disabled = false;
+        select.title    = "Filtre vidéo";
+        if (notice) notice.remove();
+
+        // Apply the page's default now that the shader pipeline exists.
+        const gpu = window._cpcGpuRenderer;
+        if (gpu && typeof gpu.setFilter === "function") {
+            const value = parseFloat(select.value);
+            if (typeof gpu.getFilter !== "function" || gpu.getFilter() !== value) {
+                gpu.setFilter(value);
+            }
+        }
+        return;
+    }
+
+    select.disabled = true;
+
+    if (state === "pending") {
+        select.title = jscpcT("Filtre vidéo — initialisation du rendu GPU…");
+        return;
+    }
+
+    // Canvas 2D fallback: no shader, hence no filter.
+    select.title = jscpcT("Filtres vidéo indisponibles : rendu Canvas 2D actif");
+    if (!notice) {
+        const span = document.createElement("span");
+        span.id          = noticeId;
+        span.textContent = jscpcT("Canvas 2D — filtres indisponibles");
+        span.style.cssText = "font-size:.7rem;color:#f9e2af;opacity:.85;align-self:center;";
+        select.parentNode.insertBefore(span, select.nextSibling);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
 // _installWebGPUAsync — post-boot WebGPU canvas overlay
 // ---------------------------------------------------------------------------
 
@@ -331,10 +438,13 @@ const AppMain = {
  * and the emulator continues on Canvas 2D unaffected.
  *
  * Overlay sizing strategy:
- *   The GPU canvas uses the same internal resolution as the CPC pixel buffer
- *   (Video_Hardware.width × Video_Hardware.height). Its CSS dimensions are kept
- *   in sync with the Canvas 2D element via syncSize(), which is called on
- *   window resize, fullscreenchange, and after every UI_Manager.resizeCanvas().
+ *   The CPC framebuffer (Video_Hardware.width × Video_Hardware.height) is
+ *   uploaded as a texture, and the GPU canvas backbuffer runs at the *displayed*
+ *   size × devicePixelRatio. That gives one fragment per real screen pixel, so
+ *   the post-processing filters (CRT scanlines, sharp bilinear, AI smooth) have
+ *   room to resample. CSS size and backbuffer are kept in sync with the Canvas 2D
+ *   element via syncSize(), called on window resize, fullscreenchange, and after
+ *   every UI_Manager.resizeCanvas().
  *
  * display() patch:
  *   The original Video_Hardware.display() is replaced with a version that fills
@@ -343,7 +453,7 @@ const AppMain = {
  */
 function _installWebGPUAsync() {
     const canvas2d = document.getElementById("screen");
-    if (!canvas2d) return;
+    if (!canvas2d) { _syncFilterSelector("canvas2d"); return; }
 
     const vh = Video_Hardware;
 
@@ -355,14 +465,19 @@ function _installWebGPUAsync() {
 
     gpuCanvas.style.position       = "absolute";
     gpuCanvas.style.zIndex         = "10";
-    gpuCanvas.style.imageRendering = "pixelated";
+    // The backbuffer is already at device-pixel resolution: let the browser
+    // map it 1:1 instead of stretching it again with nearest-neighbour.
+    gpuCanvas.style.imageRendering = "auto";
 
     canvas2d.parentNode.insertBefore(gpuCanvas, canvas2d.nextSibling);
 
     const gpu = new WebGPURenderer();
 
-    gpu.init(gpuCanvas, canvas2d, vh.width, vh.height).then(function (ok) {
-        if (!ok) { gpuCanvas.remove(); return; }
+    // Le tampon fait vh.width px mais Display.display() en rogne 15 à gauche
+    // (putImageData à -15) : la texture GPU ne garde que l'image visible.
+    const CROP_X = 15;
+    gpu.init(gpuCanvas, canvas2d, vh.width - CROP_X, vh.height, vh.width, CROP_X).then(function (ok) {
+        if (!ok) { gpuCanvas.remove(); _syncFilterSelector("canvas2d"); return; }
 
         const origDisplay = vh.display;
         vh.display = function () {
@@ -374,16 +489,35 @@ function _installWebGPUAsync() {
 
         canvas2d.style.visibility = "hidden";
         window._cpcGpuRenderer = gpu;
+        _syncFilterSelector("webgpu");
 
         /**
          * Synchronises the GPU canvas position and CSS size with the Canvas 2D
          * element after any layout change (resize, fullscreen toggle).
          */
         function syncSize() {
-            gpuCanvas.style.top    = canvas2d.offsetTop    + "px";
-            gpuCanvas.style.left   = canvas2d.offsetLeft   + "px";
-            gpuCanvas.style.width  = canvas2d.offsetWidth  + "px";
-            gpuCanvas.style.height = canvas2d.offsetHeight + "px";
+            // Backbuffer = displayed size × devicePixelRatio (one fragment per
+            // real pixel), CSS size = the Canvas 2D box so both stay aligned.
+            // Capped at 4× the framebuffer size: past that the extra fragments
+            // cost more than they add, since the source is only vh.width × vh.height.
+            const MAX_SCALE = 4;
+            const cssW = Math.max(1, canvas2d.offsetWidth);
+            const cssH = Math.max(1, canvas2d.offsetHeight);
+            const scale = Math.min(
+                window.devicePixelRatio || 1,
+                2,
+                (vh.width  * MAX_SCALE) / cssW,
+                (vh.height * MAX_SCALE) / cssH
+            );
+            const w = Math.max(1, Math.round(cssW * scale));
+            const h = Math.max(1, Math.round(cssH * scale));
+            if (gpuCanvas.width  !== w) gpuCanvas.width  = w;
+            if (gpuCanvas.height !== h) gpuCanvas.height = h;
+
+            gpuCanvas.style.top    = canvas2d.offsetTop + "px";
+            gpuCanvas.style.left   = canvas2d.offsetLeft + "px";
+            gpuCanvas.style.width  = cssW + "px";
+            gpuCanvas.style.height = cssH + "px";
         }
 
         window.addEventListener("resize", syncSize);
@@ -404,5 +538,6 @@ function _installWebGPUAsync() {
         // the fallback to Canvas 2D must always be available.
         console.warn("[WebGPU] Initialisation impossible — Canvas 2D conservé : " + (e && e.message));
         gpuCanvas.remove();
+        _syncFilterSelector("canvas2d");
     });
 }

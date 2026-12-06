@@ -65,6 +65,64 @@ var PHRASES = [
     'DRAW TO ANGLE 90,100 : \' Tracé relatif en mode Logo.'
 ];
 
+/* English quotes, used on /en/ (same order, translated where needed) */
+var PHRASES_EN = [
+    '10 PRINT "HELLO, WORLD!" : GOTO 10',
+    'RUN"BATMAN.BAS',
+    'The Z80 has 158 instructions — the 8080 had only 78.',
+    'LOAD""',
+    'Alan Sugar sold his first car radios at 14 from his market stall.',
+    'MODE 0: 160x200 pixels, 16 colours at once.',
+    'MODE 1: 320x200 pixels, 4 colours at once.',
+    'MODE 2: 640x200 pixels, 2 colours at once.',
+    'The CPC 6128 has exactly 65,536 bytes of user RAM.',
+    'MOVE 200,200 : DRAW 300,300',
+    'The alternate AF\' register is invisible but saves precious cycles.',
+    'PRINT HEX$(65535) : \' Result: FFFF',
+    'DIM A(10) : FOR I=1 TO 10 : A(I)=I*I : NEXT I',
+    'The CPC\'s AY-3-8912 chip provides 3 tone channels + 3 noise channels.',
+    'SOUND 1,200,100,15',
+    'The CPC 464 was released in the UK in June 1984.',
+    'MERGE"BASIC.BAS',
+    'The CPC+ includes an ASIC able to drive hardware sprites.',
+    'INK 0,0 : INK 1,26 : PAPER 0 : PEN 1',
+    'More than 3 million CPCs sold in Europe between 1984 and 1990.',
+    'CALL &BC0E : \' ROM BASIC call — runs a system command.',
+    'The Z80 can address 64 KB of memory directly (16-bit bus).',
+    'Amstrad bought Sinclair Research in 1986 for £5 million.',
+    'POKE &C000, 85 : PEEK(&C000) returns 85.',
+    'The CPC fires an interrupt every 52 scanlines.',
+    'OPENIN"DATA.DAT" : LINE INPUT#9, L$ : CLOSEIN',
+    'The Z80 clock in the CPC runs at exactly 4 MHz.',
+    'BORDER 26 : \' Turns the border green.',
+    'The CPC 6128 has two switchable 64 KB RAM banks.',
+    'REM -- JS CPC V2: 100% JavaScript, 0 plugins required.',
+    'IX and IY are the 16-bit index registers exclusive to the Z80.',
+    'CHAIN MERGE"PART2.BAS",1000',
+    'The DSK format is the standard 3-inch CPC disk image.',
+    'SPEED KEY 50,30 : \' Fast keyboard repeat.',
+    'The CRTC (6845) drives the CPC\'s video generation frame by frame.',
+    'CLEAR : \' Resets every BASIC variable.',
+    'Amstrad sold 1 million CPC 464s in just 6 months.',
+    'RESUME NEXT : \' Resumes execution after an error.',
+    'The Z80 bus is clocked by the CRTC — the CPU is paused during video access.',
+    'AFTER 50,1 GOSUB 1000 : \' CPC BASIC software timer.',
+    'The full CPC palette offers 27 unique colours.',
+    'DEFINT A-Z : \' Forces all integers — faster BASIC.',
+    'The CPC 6128 Plus introduces 4096 colours through its ASIC.',
+    'TAG : TAGOFF : \' The CPC\'s graphic text mode.',
+    'The Z80 runs about 1 million instructions per second at 4 MHz.',
+    'SYMBOL AFTER 240 : \' Redefines user characters.',
+    'Alan Sugar became Lord Sugar by royal decree in 2009.',
+    'EVERY 100,2 GOSUB 500 : \' Periodic BASIC interrupt.',
+    'The GX4000 is the only games console Amstrad ever produced (1990).',
+    'DRAW TO ANGLE 90,100 : \' Relative plotting in Logo mode.'
+];
+
+if (document.documentElement.lang === 'en') {
+    PHRASES = PHRASES_EN;
+}
+
 /**
  * Shows a random quote in the "Le CPC a la parole" block, with an opacity
  * transition.

@@ -54,11 +54,29 @@ function getRomListForMachine(machineVal, lang) {
             return [`${p}664.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
         case 'boot_464plus':
             return [`${p}464.ROM`, `${p}BASIC1-0.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
+        // The 6128+ runs its own OS version (v4) and AMSDOS 0.7; its system
+        // cartridge (see getSystemCartPath()) is fetched separately by
+        // AppMain.loadInitialRoms(), since a CPR is not a ROM.
         case 'boot_6128plus':
+            // 6128P.ROM has no per-language copy: it lives at the ROM root.
+            return [`${ROM_PATH}6128P.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.7.ROM`];
         case 'boot_cpc6128':
         default:
             return [`${p}6128.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
     }
+}
+
+/**
+ * Returns the system cartridge of a CPC+ for a firmware language. It lives
+ * beside the firmware ROMs of that language, like any other language-specific
+ * ROM. `spanish/CPC_PLUS.CPR` is currently a copy of the UK cartridge: no
+ * Spanish dump is distributed here yet.
+ * @param {string} lang - Firmware language: "english", "french", or "spanish".
+ * @returns {string} Cartridge path.
+ */
+function getSystemCartPath(lang) {
+    const known = ['english', 'french', 'spanish'];
+    return `${ROM_PATH}${known.includes(lang) ? lang : 'english'}/CPC_PLUS.CPR`;
 }
 
 /**

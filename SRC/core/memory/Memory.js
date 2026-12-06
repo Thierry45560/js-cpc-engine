@@ -2,7 +2,7 @@
 
 /**
  * @module Memory
- * @description RAM management, memory banking (64 KB + 512 KB expansion), and ROM switching.
+ * @description RAM management, memory banking (64 KB + up to 4 MB expansion), and ROM switching.
  *
  * CPC memory architecture:
  *   - 4 pages of 16 KB → Bank[0..3] (absolute offsets into ramData)
@@ -38,29 +38,40 @@ const Memory_Manager = {
     machineType : 2,
 
     /**
-     * Whether the 512 KB RAM expansion is installed.
-     * Enables banking modes that address up to 8 extra 64 KB banks.
+     * Whether a RAM expansion (512 KB or 4 MB) is installed.
+     * Enables banking modes that address extra 64 KB banks.
      * @type {boolean}
      */
     ramExpansion: false,
+
+    /**
+     * Installed expansion size in KB (0 = none, 512 = Dk'tronics, 4096 = RAM7/Yarek).
+     * A 4 MB card additionally decodes A10–A8 to reach 64 banks of 64 KB.
+     * @type {number}
+     */
+    ramSizeKB: 0,
 
     /**
      * Injects configuration from the host application.
      * @param {Object} bus
      * @param {number} [bus.machineType]
      * @param {boolean} [bus.ramExpansion]
+     * @param {number}  [bus.ramSizeKB]
      */
     link(bus) {
         if ('machineType'  in bus) this.machineType  = bus.machineType;
         if ('ramExpansion' in bus) this.ramExpansion = bus.ramExpansion;
+        if ('ramSizeKB'    in bus) this.ramSizeKB    = bus.ramSizeKB;
     },
 
     /**
-     * Full RAM buffer: 576 KB (589 824 bytes) to accommodate the base 64 KB
-     * plus up to eight 64 KB expansion banks.
+     * Full RAM buffer: 4 160 KB (4 259 840 bytes) to accommodate the base
+     * 64 KB plus up to sixty-four 64 KB expansion banks (4 MB card).
+     * Allocated at full size up front because GateArray keeps a reference to
+     * this array for video fetches (`getRamArrayRef()`).
      * @type {Uint8Array}
      */
-    ramData: new Uint8Array(589824),
+    ramData: new Uint8Array(65536 * 65),
 
     /**
      * Absolute byte offsets of the four 16 KB pages within `ramData`.
@@ -76,6 +87,13 @@ const Memory_Manager = {
     memoryBanks: new Int32Array(4),
 
     /**
+     * Last banking command byte written to the memory mapper port.
+     * Kept so snapshots can restore the exact paging layout.
+     * @type {number}
+     */
+    bankingRegister: 0,
+
+    /**
      * Resets RAM to all zeros and restores the default linear banking layout.
      */
     reset() {
@@ -85,18 +103,41 @@ const Memory_Manager = {
         this.Bank[2] = 32768;
         this.Bank[3] = 49152;
         this.memoryBanks.fill(0);
+        this.bankingRegister = 0;
     },
 
     /**
      * Processes a Z80 OUT to the memory mapper port.
-     * The port is selected when A15=0; the value qualifies when bits 7:6 = 11.
+     * The value qualifies when bits 7:6 = 11; the port window depends on the
+     * card (A15=0 for 512 KB, A15..A11=01111 for the extended 4 MB standard).
      * @param {number} port  - 16-bit port address.
      * @param {number} value - 8-bit data byte from the Z80.
      */
     writePort(port, value) {
-        if ((port & 0x8000) === 0 && (value >>> 6) === 3) {
-            this.updateBanking(value);
+        if ((value >>> 6) !== 3) return;
+
+        if (this.ramSizeKB >= 4096) {
+            // Extended standard (RAM7/Yarek): the card decodes A15..A11 = 01111
+            // (ports &78xx–&7Fxx); A10–A8 hold the high bank-number bits.
+            if ((port & 0xF800) === 0x7800) this.updateBanking(value, port);
+        } else if ((port & 0x8000) === 0) {
+            // Dk'tronics-compatible cards decode A15 = 0 only.
+            this.updateBanking(value, port);
         }
+    },
+
+    /**
+     * Resolves the 64 KB expansion bank selected by a banking byte.
+     * Below 4 MB only bits 5:3 are used. On a 4 MB card, the high bits come
+     * from A10–A8 in inverted form (port &7Fxx = block 0, &78xx = block 7).
+     * @param {number} value - Banking command byte.
+     * @param {number} port  - 16-bit port address the byte was written to.
+     * @returns {number} Bank index (0–7, or 0–63 on a 4 MB card).
+     */
+    expansionBank(value, port) {
+        const low = (value >>> 3) & 7;
+        if (this.ramSizeKB < 4096) return low;
+        return low | ((((port >>> 8) ^ 0xFF) & 7) << 3);
     },
 
     /**
@@ -110,12 +151,16 @@ const Memory_Manager = {
      *   4–7 — Page 1 mapped to a specific 16 KB slot within an expansion bank;
      *          all other pages stay at their linear positions.
      *
-     * When ramExpansion is true, bits 5:3 of `value` select one of eight 64 KB
-     * expansion banks (bankBase = bank * 65536 + 65536).
+     * When ramExpansion is true, bits 5:3 of `value` select the low part of the
+     * 64 KB bank number; on a 4 MB card A10–A8 supply its high bits (0–63).
+     * The bank offset is always bank * 65536 + 65536.
      *
      * @param {number} value - Banking command byte (bits 7:6 = 11 already verified).
+     * @param {number} [port] - Port the byte was written to (extended 4 MB banking).
      */
-    updateBanking(value) {
+    updateBanking(value, port = 0x7F00) {
+        this.bankingRegister = value & 0xFF;
+
         if (this.machineType !== 2 && this.machineType !== 4 && !this.ramExpansion) return;
 
         switch (value & 7) {
@@ -124,25 +169,25 @@ const Memory_Manager = {
                 this.Bank[2] = 32768;  this.Bank[3] = 49152;
                 break;
             case 1: {
-                const bankBase = (this.ramExpansion ? (value >>> 3) & 7 : 0) * 65536 + 65536;
+                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
                 this.Bank[0] = 0;      this.Bank[1] = 16384;
                 this.Bank[2] = 32768;  this.Bank[3] = bankBase | 49152;
                 break;
             }
             case 2: {
-                const bankBase = (this.ramExpansion ? (value >>> 3) & 7 : 0) * 65536 + 65536;
+                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
                 this.Bank[0] = bankBase;           this.Bank[1] = bankBase | 16384;
                 this.Bank[2] = bankBase | 32768;   this.Bank[3] = bankBase | 49152;
                 break;
             }
             case 3: {
-                const bankBase = (this.ramExpansion ? (value >>> 3) & 7 : 0) * 65536 + 65536;
+                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
                 this.Bank[0] = 0;      this.Bank[1] = 49152;
                 this.Bank[2] = 32768;  this.Bank[3] = bankBase | 49152;
                 break;
             }
             default: {
-                const bankBase = (this.ramExpansion ? (value >>> 3) & 7 : 0) * 65536 + 65536;
+                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
                 this.Bank[0] = 0;
                 this.Bank[1] = bankBase | ((value & 3) << 14);
                 this.Bank[2] = 32768;
@@ -242,10 +287,22 @@ const ROM_Manager = {
     romMapping      : 0,
     /** Whether the CPC+ ASIC RAM is mapped over page 1. @type {boolean} */
     asicRamEnabled  : false,
+    /**
+     * Last CPC+ cartridge select byte written, kept so snapshots can restore
+     * the exact cartridge bank and page mapping.
+     * @type {number}
+     */
+    asicRomSelect   : 0,
     /** Binary data of the currently active lower ROM. @type {Uint8Array|null} */
     currentLowerRom : null,
     /** Binary data of the currently active upper ROM. @type {Uint8Array|null} */
     currentUpperRom : null,
+    /**
+     * Last Gate Array ROM configuration byte written (ROM enable flags +
+     * screen mode). Kept so snapshots can restore the exact value.
+     * @type {number}
+     */
+    configRegister  : 0,
 
     /**
      * Loads the lower (OS) ROM image.
@@ -261,7 +318,12 @@ const ROM_Manager = {
      * @param {Uint8Array} data - ROM binary contents.
      */
     loadUpperRom(slot, data) {
+        // Both containers are kept in sync: classic CPCs read the ROM slots from
+        // `lowerRom` (a Map), while CPC+ models read `upperRoms` (the array
+        // also filled by the CPR cartridge parser). Writing only one of them made
+        // the 6128+ boot with no BASIC ROM.
         this.lowerRom.set(slot, data);
+        this.upperRoms[slot & 31] = data;
     },
 
     /**
@@ -282,6 +344,8 @@ const ROM_Manager = {
         this.lowerRomEnabled    = true;
         this.romMapping         = 0;
         this.asicRamEnabled     = false;
+        this.asicRomSelect      = 0;
+        this.configRegister     = 0;
     },
 
     /**
@@ -303,6 +367,7 @@ const ROM_Manager = {
      * @param {number} slot - Cartridge slot identifier byte.
      */
     selectAsicRom(slot) {
+        this.asicRomSelect   = slot & 0xFF;
         this.currentLowerRom = this.upperRoms[slot & 7];
         this.romMapping      = (slot >>> 3) & 3;
 
@@ -320,6 +385,7 @@ const ROM_Manager = {
      * @param {number} value - Gate Array ROM config byte.
      */
     updateRomConfig(value) {
+        this.configRegister = value & 0xFF;
         this._updatePaletteRom(value & 3);
         this.upperRomEnabled = (value & 0x08) === 0;
         this.lowerRomEnabled = (value & 0x04) === 0;
@@ -328,14 +394,22 @@ const ROM_Manager = {
     /**
      * Selects the active upper ROM.
      * On classic CPC: slot 7 = AMSDOS, any other slot = BASIC (slot 0).
-     * On CPC+ (machineType ≥ 4): slot indexes directly into the 32-entry upperRoms array.
-     * @param {number} slot - ROM slot index (0–31).
+     * On CPC+ (machineType ≥ 4): the logical ROM number is translated to a
+     * cartridge page (0 → 1 for BASIC, 7 → 3 for AMSDOS, bit 7 → physical page).
+     * @param {number} slot - Logical ROM number (0–255).
      */
     selectRom(slot) {
         this.selectedUpperRom = slot;
 
         if (this.machineType >= 4) {
-            this.currentUpperRom = this.upperRoms[slot & 31] || null;
+            // CPC+ ROM-select translation for the system cartridge:
+            //   logical 7 (AMSDOS) -> physical page 3
+            //   bit 7 set          -> physical page slot & 31
+            //   any other logical  -> physical page 1 (BASIC)
+            const page = (slot & 0x80) ? (slot & 31)
+                       : (slot === 7   ? 3
+                       : 1);
+            this.currentUpperRom = this.upperRoms[page] || null;
         } else {
             this.currentUpperRom = this.lowerRom.get(slot === 7 ? 7 : 0) || null;
         }

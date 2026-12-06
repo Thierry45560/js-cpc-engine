@@ -1,132 +1,192 @@
 # JS-CPC Engine 🚀
-### High-Performance Amstrad CPC / CPC+ / GX4000 Emulator Core
+### Moteur d'émulation Amstrad CPC / CPC+ / GX4000 en JavaScript
 
-**JS-CPC** est un moteur d'émulation ultra-performant écrit en JavaScript moderne. Contrairement aux idées reçues sur le JavaScript, ce moteur rivalise avec des implémentations natives grâce à une architecture optimisée et l'utilisation de **WebGPU**.
+**Français** · [English](README.uk.md) · [Español](README.es.md)
 
-Il est conçu pour être **totalement modulaire** : chaque composant (CPU Z80, puce sonore AY, contrôleur vidéo) peut être extrait et réutilisé dans d'autres projets de rétro-computing.
+**JS-CPC** est un moteur d'émulation écrit en JavaScript moderne, sans compilation ni
+WebAssembly. Il émule un Amstrad CPC 464, 664, 6128, un CPC+ (464+/6128+) et un GX4000 :
+CPU Z80, CRTC (4 types), Gate Array, ASIC CPC+, AY-3-8912, lecteur de disquette, cassette,
+cartouches, clavier et joystick.
 
----
+Le moteur est **modulaire** : le Z80, l'AY ou le contrôleur de disquette peuvent être
+extraits et réutilisés seuls, et l'émulateur entier s'intègre dans n'importe quel site
+en quelques lignes — voir la section **Intégrer l'émulateur sur votre site**.
 
-## 🔥 Points Forts
-
-### 🚀 Performance & Accessibilité
-
-- **Vitesse brute :** La démo mythique *Batman Forever* tourne à plus de **400 FPS**, prouvant l'efficacité de l'interprétation et du rendu.
-- **Flexibilité totale :** Contrairement au C++, aucun pipeline de compilation complexe (Make, CMake, etc.) n'est requis. Le code est immédiatement lisible, testable et modifiable dans n'importe quel navigateur.
-- **Optimisation JIT :** Le code est écrit pour favoriser les optimisations des moteurs JS modernes (V8, SpiderMonkey), offrant une fluidité exceptionnelle sans la lourdeur de la gestion manuelle de la mémoire.
-
-### 🎯 Précision Chirurgicale
-
-- **ZEXALL Ready :** Le cœur du processeur **Z80** a passé avec succès l'intégralité des tests de conformité **ZEXALL**, garantissant une émulation parfaite de chaque instruction, flag et comportement documenté (ou non).
-- **Timings pilotés au cycle interne :** Le décompte des T-states suit un modèle de « cycles internes » propre au moteur (suffisant pour piloter le CRTC et l'affichage), et non une reproduction cycle par cycle de la durée matérielle du Z80. La conformité *sémantique* est, elle, certifiée par ZEXALL.
-
-### 🏗️ Architecture Modulaire
-
-Le projet est construit comme un ensemble de briques indépendantes :
-
-- **Z80.js :** Un processeur Z80 complet et autonome.
-- **AY38910.js :** Une puce sonore fidèle, utilisable pour n'importe quel projet d'émulation (MSX, Spectrum, Arcade).
-- **FDC_Controller.js :** Un contrôleur de disquette (NEC µPD765) robuste.
-- **WebGPU Renderer :** Un backend graphique moderne pour une latence minimale.
+Ce dépôt contient **uniquement le moteur et ses dépendances**. Le site
+[www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, ROMs, disquettes, miniatures)
+n'est pas versionné ici.
 
 ---
 
-## 🛠️ Spécifications Techniques
+## 🖼️ Intégrer l'émulateur sur votre site
 
-| Composant | Détails de l'émulation |
+C'est le moyen le plus simple de proposer un Amstrad CPC jouable sur votre page :
+**aucune installation, aucun script à écrire**. L'écran seul est servi par `play.html`,
+conçu pour être affiché dans une iframe (ou une fenêtre).
+
+### Générateur de code
+
+👉 **[www.js-cpc.fr/embed.html](https://www.js-cpc.fr/embed.html)** — versions
+[anglaise](https://www.js-cpc.fr/en/embed.html) et
+[espagnole](https://www.js-cpc.fr/es/embed.html).
+
+Choisissez la machine, la largeur, un jeu éventuel : la page affiche l'URL, les dimensions
+et deux extraits prêts à copier — un **encart iframe** et un **bouton « fenêtre volante »**.
+
+### Encart iframe
+
+```html
+<iframe
+  src="https://www.js-cpc.fr/play.html?game=https%3A%2F%2Fexemple.com%2Fjeu.dsk&cpctype=2&width=640"
+  width="640"
+  height="445"
+  style="border:0;display:block;max-width:100%;height:auto;aspect-ratio:783/544"
+  title="JS-CPC — émulateur Amstrad CPC"
+  loading="lazy"
+  allow="autoplay"></iframe>
+```
+
+Sans `game`, l'iframe démarre sur le BASIC du modèle choisi : le visiteur peut alors
+charger sa propre disquette ou taper son programme.
+
+### Paramètres d'URL de `play.html`
+
+| Paramètre | Valeurs | Rôle |
+| :--- | :--- | :--- |
+| `game` | URL **absolue** (`.dsk`, `.sna`, `.cpr`) | Média chargé au démarrage. Le serveur qui l'héberge doit autoriser le CORS. |
+| `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Machine émulée. Par défaut : CPC 6128. |
+| `width` | 200 à 1600 (défaut `640`) | Largeur de l'écran en pixels ; la hauteur suit le ratio CPC. |
+| `crop` | `1` | Recadre sur la zone active du CPC, sans overscan (ratio 640/400). |
+| `lang` | `fr`, `en`, `es` | Langue de l'indication « Cliquez pour jouer ». |
+
+Notes d'intégration :
+
+- **CORS** : un fichier servi depuis un autre domaine doit répondre avec
+  `Access-Control-Allow-Origin`. Hébergez le `.dsk` sur le même domaine pour éviter tout réglage.
+- **Son** : les navigateurs bloquent l'audio avant une interaction. Le son démarre au premier
+  clic dans l'iframe ; rien à coder.
+- **Clavier** : il suit le clic dans l'encart. Les flèches et la barre d'espace sont capturées
+  par l'émulateur dès que l'encart a le focus.
+
+### Bouton « fenêtre volante »
+
+Pour ouvrir l'émulateur au-dessus de la page, sans barre d'adresse, chargez le script
+d'intégration puis appelez `JSCPCFloat.open(url, largeur, hauteur)` :
+
+```html
+<button type="button"
+        onclick="JSCPCFloat.open('https://www.js-cpc.fr/play.html?cpctype=2', 640, 445)">
+  Jouer
+</button>
+<script src="https://www.js-cpc.fr/js/ui/pages/embed-float.js"></script>
+```
+
+Le script est également dans ce dépôt : [`SRC/ui/pages/embed-float.js`](SRC/ui/pages/embed-float.js).
+
+---
+
+## ✨ Points forts
+
+### 🚀 Performance
+
+- **Vitesse brute** : la démo *Batman Forever* tourne à plus de **400 FPS**, sans WebAssembly.
+- **Zéro build** : pas de Make, CMake ni transpileur ; le code est lisible et modifiable dans
+  n'importe quel navigateur.
+- **Code optimisé pour le JIT** : structures simples, pas d'allocation par frame, boucle
+  d'émulation découplée du rendu (Canvas 2D ou WebGPU).
+
+### 🎯 Précision
+
+- **ZEXALL** : le cœur Z80 passe les 67 tests de conformité (registres, drapeaux, opcodes
+  documentés et non documentés).
+- **CRTC** : les quatre variantes sont émulées (HD6845S, UM6845R, MC6845, ASIC), y compris
+  leurs différences de synchronisation horizontale.
+- **CPC+ / GX4000** : ASIC complet (palette 4096 couleurs, sprites 16×16, DMA, scroll),
+  démarrage depuis la cartouche système (FR, UK, ES) ou une cartouche de jeu `.CPR`.
+- **Périphériques** : FDC µPD765, AMSDOS, cassette, snapshot `.SNA`, imprimante Centronics.
+
+### 🏗️ Architecture modulaire
+
+| Module | Rôle |
 | :--- | :--- |
-| **CPU** | Zilog Z80 (ZEXALL 67/67 — conformité sémantique) |
-| **Vidéo** | Gate Array, ASIC (CPC+), CRTC (tous types émulés), rendu WebGPU / Canvas 2D |
-| **Audio** | AY-3-8910 (WebAudio API) |
-| **Périphériques** | PPI 8255, FDC (Floppy), Clavier, Joystick |
-| **Formats** | `.DSK`, `.SNA`, `.CPR` (Cartouches GX4000), `.TAP` |
+| `core/cpu/Z80.js` | Processeur Z80 complet et autonome |
+| `core/audio/AY38910.js` | AY-3-8912 (utilisable pour MSX, Spectrum, arcade) |
+| `core/peripherals/FDC_Controller.js` | Contrôleur de disquette NEC µPD765 |
+| `core/video/*` | CRTC, Gate Array, ASIC, rendu des pixels |
+| `adapters/graphics/*` | Canvas 2D, WebGPU et filtres (Sharp Bilinear, CRT, anti-escalier) |
 
 ---
 
-## 📂 Structure du Projet
+## 🛠️ Spécifications
 
-Le moteur vit dans `SRC/`, à la racine du dépôt :
+| Composant | Détails |
+| :--- | :--- |
+| **CPU** | Zilog Z80 (ZEXALL 67/67) |
+| **Vidéo** | Gate Array, ASIC CPC+, CRTC types 0–3, Canvas 2D / WebGPU |
+| **Audio** | AY-3-8912 via Web Audio API (stéréo ABC ou mono) |
+| **Mémoire** | 64 / 128 Ko, extension 512 Ko, banking CPC+ |
+| **Périphériques** | PPI 8255, FDC, clavier 10×8, joystick, imprimante |
+| **Formats** | `.dsk`, `.sna`, `.cpr`, `.cdt`/`.wav`, `.zip` |
+| **Machines** | CPC 464, 664, 6128, 464+, 6128+, GX4000 |
+
+---
+
+## 📂 Structure du dépôt
 
 ```text
 SRC/
 ├── core/
-│   ├── cpu/          # Le cœur Z80 (Zexall validated)
-│   ├── audio/        # Émulation sonore AY-3-8910
-│   ├── video/        # ASIC, GateArray, CRTC, Display
-│   ├── memory/       # Gestion de la RAM/ROM et Banking
-│   ├── peripherals/  # FDC (Disquettes), Tape, Clavier, Snapshots
-│   └── system/       # Bus système et orchestrateur (Emulator_Core)
-├── adapters/         # Ponts vers les APIs Web (WebGPU, WebAudio, DOM)
-└── tools/            # Utilitaires (parsing de fichiers, formats)
+│   ├── cpu/          # Z80 (ZEXALL)
+│   ├── audio/        # AY-3-8910
+│   ├── video/        # MC6845, Gate Array, ASIC, Display
+│   ├── memory/       # RAM/ROM, banking, chargement des firmwares
+│   ├── peripherals/  # FDC, DSK, cassette, clavier, snapshots, cartouches
+│   └── system/       # Config, Emulator_Core, Emulator_Setup, loader
+├── adapters/         # Canvas 2D, WebGPU, DOM, Web Audio
+├── tools/            # Parseurs et utilitaires (ZIP, formatage, désassembleur)
+├── libs/             # Dépendances tierces (inflate, JSZip)
+└── ui/               # Pages et intégration (cpc-blank, play, embed-float, i18n)
+examples/cpc-minimal.html   # page minimale, liste de référence des <script>
+scripts/sync-site.mjs       # SRC/ → site/js/ (miroir du site web)
 ```
 
-`SRC/` est la seule copie éditée à la main. Les pages du site chargent leurs
-scripts par des chemins relatifs (`js/core/cpu/Z80.js`) : elles consomment donc
-un miroir `site/js/`, régénéré depuis `SRC/`. `npm run sync:site` l'écrit,
-`npm run check:site` vérifie que les deux copies sont identiques — c'est le
-contrôle à passer avant tout transfert chez l'hébergeur.
+`SRC/` est la **seule copie éditée à la main** : les pages du site chargent leurs scripts
+par des chemins relatifs (`js/core/cpu/Z80.js`) et consomment donc un miroir `site/js/`,
+hors dépôt. Pour travailler sur le site :
 
-Le dossier `site/` — pages HTML, styles, bibliothèques tierces, ROM et données
-de jeux — **n'est pas versionné ici** : il est transféré sur [www.js-cpc.fr](https://www.js-cpc.fr),
-le moteur ci-dessus restant la source publiée.
+```bash
+node scripts/sync-site.mjs           # SRC/ → site/js/
+node scripts/sync-site.mjs --check   # vérifie que le miroir est identique
+```
 
 ---
 
-## 🚀 Utilisation Rapide
+## 🚀 Démarrage rapide (auto-hébergé)
 
-Le moteur fonctionne sur un modèle de **singletons globaux** chargés séquentiellement par des balises `<script>` déclarées dans l'ordre strict des dépendances. Il n'expose **pas** d'API de classe importable — chaque module s'enregistre dans le scope global. Le fichier `examples/cpc-minimal.html` donne la liste de référence.
+Le moteur fonctionne par **singletons globaux** chargés dans un ordre strict de dépendances ;
+il n'expose pas d'API `import`. [`examples/cpc-minimal.html`](examples/cpc-minimal.html)
+donne la liste ordonnée des balises `<script>` et un exemple complet.
 
-### 1. Structure HTML minimale
+### 1. Éléments DOM requis
 
 ```html
-<!DOCTYPE html>
-<html>
-<head>
-  <!-- Aucune dépendance JavaScript : le DOM utilise les API natives
-       (querySelector, addEventListener, classList, Web Animations API). -->
-</head>
-<body>
-
-  <!-- Canvas principal — requis par Video_Hardware.init() -->
-  <canvas id="screen"></canvas>
-
-  <!-- Élément de statut — requis par Emulator_Core -->
-  <span id="status">Chargement...</span>
-
-  <!-- LEDs lecteurs — requis par Emulator_Setup.js -->
-  <span id="drivea-led"></span>
-  <span id="driveb-led"></span>
-
-  <!-- Compteur cassette — requis par Emulator_Setup.js -->
-  <span id="tape-counter"></span>
-
-  <!-- Sélecteur de machine — requis par Emulator_Core.hardReset() -->
-  <select id="snapshot">
-    <option value="boot_cpc6128" selected>CPC 6128</option>
-    <option value="boot_cpc464">CPC 464</option>
-    <option value="boot_6128plus">GX4000 / CPC 6128+</option>
-  </select>
-
-  <!-- Chargement séquentiel de tous les modules : reprendre la liste ordonnée
-       de <script src> de examples/cpc-minimal.html -->
-
-</body>
-</html>
+<canvas id="screen" width="768" height="272"></canvas>
+<span id="status"></span>
+<span id="drivea-led"></span><span id="driveb-led"></span>
+<span id="tape-counter"></span>
+<select id="snapshot">
+  <option value="boot_cpc6128" selected>CPC 6128</option>
+  <option value="boot_cpc464">CPC 464</option>
+  <option value="boot_6128plus">CPC 6128+</option>
+</select>
+<!-- + les champs cachés listés dans examples/cpc-minimal.html -->
 ```
 
-> **Pourquoi des `<script>` et pas des `import` ?**
-> Les 30 modules du moteur partagent des singletons globaux (`CPU_Z80`, `Config_Manager`, `Audio_Output`…).
-> Ils doivent être exécutés dans un ordre strict de dépendances, que l'ordre des balises `<script>` garantit.
+`Emulator_Setup.js`, chargé en dernier, appelle `AppMain.reset()` puis
+`AppMain.loadInitialRoms()` dès que le DOM est prêt : le prompt BASIC apparaît sans autre
+code, pour peu que les fichiers `ROM/` soient présents.
 
-`Emulator_Setup.js` (chargé en dernier) appelle automatiquement `AppMain.reset()` et
-`AppMain.loadInitialRoms()` dès que le DOM est prêt. Il n'y a **rien d'autre à écrire** pour obtenir
-le prompt BASIC du CPC, dès que les fichiers `ROM/` sont présents.
-
----
-
-### 2. Charger un fichier DSK, SNA ou CPR
-
-Une fois `hardReset()` effectué, injectez un média via les parseurs intégrés :
+### 2. Charger une disquette, un snapshot ou une cartouche
 
 ```javascript
 var xhr = new XMLHttpRequest();
@@ -137,151 +197,105 @@ xhr.onload = function () {
     if (xhr.status !== 200 && xhr.status !== 0) return;
     var data = new Uint8Array(xhr.response);
 
-    // Option A — Disquette .DSK → Lecteur A
+    // Disquette .DSK → lecteur A
     Floppy_Drive_A.diskImage = DSK_Parser.parseFile(data);
-    setTimeout(function () {
-        // L'injection elle-même avance ensuite sur les frames/VBL émulées.
-        CPC_INPUT.keyboard.autotype('RUN"monJeu.bas\r');
-    }, 2000); // délai de démarrage, pas le timing de frappe
+    CPC_INPUT.keyboard.autotype('RUN"monJeu.bas\r');   // frappe synchronisée sur les frames
 
-    // Option B — Snapshot .SNA
+    // Snapshot .SNA
     // SNA_Parser.parseFile(data);
     // Emulator_Core.resumeEmulator();
 
-    // Option C — Cartouche CPC+ .CPR
-    // window.files = window.files || {};
+    // Cartouche CPC+ .CPR (jeu)
     // window.files['AUTOLOAD/jeu.cpr'] = data;
-    // window.currentCprPath             = 'AUTOLOAD/jeu.cpr';
+    // window.currentCprPath = 'AUTOLOAD/jeu.cpr';
     // Emulator_Core.hardReset();
 };
-
 xhr.send();
 ```
-
----
 
 ### 3. Contrôler l'émulateur
 
 ```javascript
-// Pause / Reprise
 Emulator_Core.pauseEmulator();
 Emulator_Core.resumeEmulator();
-
-// Reset matériel complet (relit #snapshot pour choisir le modèle)
-Emulator_Core.hardReset();
-
-// Mode turbo (×20 de vitesse, audio désactivé automatiquement)
-toggleTurbo();
-
-// Volume (0–100)
-Config_Manager.setVolume(80);
+Emulator_Core.hardReset();      // relit #snapshot (modèle) et recharge les ROMs
+Config_Manager.setVolume(80);   // 0–100
+toggleTurbo();                  // ×20, audio coupé automatiquement
 ```
 
----
+### 4. Son
 
-### 4. Son — démarré au premier geste, sans rien manipuler
-
-Les navigateurs interdisent de créer un `AudioContext` sans interaction
-préalable : un contexte ouvert au chargement reste `suspended` et ne produit
-rien. Les pages de l'émulateur n'ont rien à faire — `UI_Manager.bindSoundButton()`
-(appelé par `Emulator_Setup.js`) arme `bindAudioResume()` dès que le son est
-actif, et le contexte naît donc au PREMIER geste (clic, touche), sans passer par
-le bouton son. Ce n'était pas le cas auparavant : la page restait muette, icône
-« son actif » comprise, jusqu'à ce que l'utilisateur coupe puis réactive le son.
-Verrouillé par `tests/browser/audio-son-chromium.spec.mjs`.
-
-Sur une page qui n'utilise pas `bindSoundButton()`, armez l'écouteur vous-même :
+Les navigateurs interdisent un `AudioContext` avant interaction. `UI_Manager.bindSoundButton()`
+( appelé par `Emulator_Setup.js`) arme la reprise au premier geste. Sur une page sans ce
+bouton :
 
 ```javascript
-UI_Manager.bindAudioResume('pointerdown keydown');   // un seul geste, puis l'écouteur se retire
+UI_Manager.bindAudioResume('pointerdown keydown');
+// ou, depuis votre propre gestionnaire :
+await Audio_Output.Resume();
+Emulator_Core.resumeEmulator();
 ```
 
-Ou appelez `Audio_Output.Resume()` depuis votre propre gestionnaire de geste :
+### 5. Arborescence `ROM/` attendue
 
-```javascript
-document.getElementById('monBoutonPlay').addEventListener('click', async function () {
-    await Audio_Output.Resume();     // crée et déverrouille l'AudioContext
-    Emulator_Core.resumeEmulator();  // lance la boucle d'émulation
-});
-```
-
-Les appels concurrents sont sans danger : `Audio_Output.init()` est idempotent
-(verrou `_initPromise`), un second appel renvoie la promesse en cours au lieu de
-créer un second `AudioContext`.
-
----
-
-### 5. Arborescence ROM/ requise
-
-```
+```text
 ROM/
-├── english/
-│   ├── 6128.ROM        ← firmware OS CPC 6128
-│   └── BASIC1-1.ROM    ← BASIC Locomotive 1.1
-├── french/
-│   └── ...
-├── spanish/
-│   └── ...
-└── AMSDOS_0.5.ROM      ← DOS disquette (commun à tous les modèles)
+├── english/  464.ROM  664.ROM  6128.ROM  BASIC1-0.ROM  BASIC1-1.ROM  CPC_PLUS.CPR
+├── french/   …  CPC_PLUS.CPR
+├── spanish/  …  CPC_PLUS.CPR
+├── 6128P.ROM          ← OS CPC+ (racine, pas de copie par langue)
+├── AMSDOS_0.5.ROM
+└── AMSDOS_0.7.ROM     ← AMSDOS des CPC+
 ```
 
-La langue est lue dans le cookie `firmware` (`english` par défaut). Les ROMs sont chargées automatiquement par `ROM_Manager.loadROMs()` au démarrage. **Changer de firmware depuis la fenêtre de configuration purge le cache des ROM et recharge la page automatiquement** : le firmware injecte du code et modifie l'état global de dizaines d'objets, que rejouer à chaud laissait incohérent — il ne restait donc qu'à reconstruire le contexte JavaScript. Le cookie est écrit AVANT le rechargement, sans quoi la page repartirait sur le firmware précédent. Verrouillé par `tests/system/config-rom.test.mjs`.
+La langue du firmware est lue dans le cookie `firmware` (`english` par défaut) : elle choisit
+le dossier de ROMs **et** la cartouche système du CPC+ (`CPC_PLUS.CPR` de ce dossier). Changer
+de firmware depuis la fenêtre de configuration recharge la page — le firmware injecte du code
+et modifie l'état global de dizaines d'objets, qu'un rechargement à chaud laissait incohérent.
 
 ---
 
-## 🛠️ Usage Node.js — Sans navigateur
+## 🛠️ Usage Node.js — sans navigateur
 
-Pour des usages hors navigateur (catalogage, outils CLI, tests), les parseurs peuvent être extraits indépendamment du moteur : aucune ROM, aucun audio, aucun canvas n'est requis pour lire une disquette `.DSK` ou un snapshot `.SNA`.
-
-Ces modules sont des **scripts classiques** (`SRC/core/peripherals/DSK_Parser.js` déclare `DSK_Parser` dans le scope global, sans `export`) : ils ne s'importent pas, ils s'évaluent. `tests/helpers/z80-harness.mjs` montre la technique — lecture du fichier puis `vm.runInThisContext` avec un `filename`, ce qui évite toute transformation du code et laisse la couverture attribuée au bon fichier.
-
----
-
-## ✅ Tests
-
-Ce dépôt publie les suites du **cœur Z80** et de **ZEXALL** : `tests/z80/`,
-leurs harnais (`z80-harness.mjs`, `z80-reference.mjs`, `zexall-runner.mjs`) et la
-fixture `tests/fixtures/zexall.com`. Ce sont les suites qui accompagnent le
-moteur.
-
-```bash
-npm install
-npm run test:zexall   # conformité Z80 complète (~4 min, opt-in)
-```
-
-### ZEXALL — conformité du cœur Z80
-
-[ZEXALL](https://github.com/agn453/ZEXALL) est **la** référence de conformité du cœur Z80 : 67 tests couvrant l'intégralité des opcodes, des drapeaux et des comportements documentés (ou non) par le constructeur. Le binaire `tests/fixtures/zexall.com` est embarqué, et son SHA-256 est vérifié au chargement.
-
-ZEXALL est **opt-in** et volontairement absent de `npm test` : il exécute ~5,7 milliards d'instructions et prend environ 4 minutes.
-
-```bash
-npm run test:zexall
-```
-
-Le run en cours de référence : **67/67, 0 erreur, 5 764 195 500 instructions, 14 116 426 828 T-states.**
-
-Ces compteurs sont **identiques** avant et après le correctif des opcodes `ED` non documentés : la modification n'altère rien de ce que ZEXALL mesure.
-
-Note : ZEXALL contrôle la *sémantique* (registres, drapeaux, mémoire), pas la *durée*. Le comptage des T-states suit un modèle de cycles internes propre au moteur — voir « Précision Chirurgicale » plus haut.
+Pour du catalogage ou des outils en ligne de commande, les parseurs s'extraient du moteur :
+aucune ROM, aucun canvas, aucun audio n'est nécessaire pour lire un `.DSK`, un `.SNA` ou un
+`.CPR`. Ces modules sont des scripts classiques (ils déclarent un global, sans `export`) :
+ils ne s'importent pas, ils s'évaluent (`vm.runInThisContext` avec un `filename`).
 
 ---
 
-## 🌐 Démo en ligne
+## ✅ Conformité Z80
 
-Retrouvez l'implémentation complète avec interface utilisateur sur :
+[ZEXALL](https://github.com/agn453/ZEXALL) est la référence de conformité du Z80 : 67 tests
+couvrant tous les opcodes, drapeaux et comportements documentés ou non. Le cœur du moteur
+passe **67/67, 0 erreur** (5 764 195 500 instructions, 14 116 426 828 T-states).
 
-👉 [www.js-cpc.fr](https://www.js-cpc.fr)
+ZEXALL contrôle la *sémantique* (registres, drapeaux, mémoire), pas la *durée* : le comptage
+des T-states suit un modèle de cycles internes propre au moteur, suffisant pour piloter le
+CRTC et l'affichage.
+
+---
+
+## 🌐 Démo
+
+L'implémentation complète, avec interface, catalogue et intégrations :
+
+👉 **[www.js-cpc.fr](https://www.js-cpc.fr)** — générateur d'intégration :
+**[embed.html](https://www.js-cpc.fr/embed.html)**
 
 ---
 
 ## 📜 Licence
 
-Ce projet est sous licence **MIT**. Vous pouvez librement réutiliser les modules CPU ou Son pour vos propres projets.
+Projet sous licence **MIT** : les modules CPU, audio, vidéo et périphériques peuvent être
+réutilisés librement dans vos propres projets.
+
+Les ROMs Amstrad (firmware, BASIC, AMSDOS, cartouches système) ne sont pas distribuées dans
+ce dépôt : Amstrad autorise leur redistribution avec les émulateurs, mais vous devez vous
+procurer les fichiers et respecter la licence qui les accompagne.
 
 ---
 
-> **Pourquoi utiliser JS-CPC ?**
-> Si vous développez un outil de debug, un nouveau jeu CPC, ou si vous voulez intégrer un émulateur performant
-> dans une application web sans les contraintes de WebAssembly ou du C++ natif, **JS-CPC** est la solution
-> la plus souple et la plus puissante disponible actuellement.
+> **Pourquoi JS-CPC ?** Pour intégrer un Amstrad CPC complet dans une page web — encart
+> iframe, fenêtre ou moteur embarqué — sans WebAssembly, sans build et sans dépendance
+> lourde.

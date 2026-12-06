@@ -1,0 +1,299 @@
+# JS-CPC Engine 🚀
+### Amstrad CPC / CPC+ / GX4000 emulation engine in JavaScript
+
+[Français](README.md) · **English** · [Español](README.es.md)
+
+**JS-CPC** is an emulation engine written in modern JavaScript, with no build step and no
+WebAssembly. It emulates an Amstrad CPC 464, 664, 6128, a CPC+ (464+/6128+) and a GX4000:
+Z80 CPU, CRTC (4 types), Gate Array, CPC+ ASIC, AY-3-8912, floppy drive, tape, cartridges,
+keyboard and joystick.
+
+The engine is **modular**: the Z80, the AY or the floppy controller can be extracted and
+reused on their own, and the whole emulator can be embedded in any website in a few lines —
+see the **Embed the emulator on your site** section.
+
+This repository contains **the engine and its dependencies only**. The website
+[www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, ROMs, disks, thumbnails) is not
+versioned here.
+
+---
+
+## 🖼️ Embed the emulator on your site
+
+The easiest way to offer a playable Amstrad CPC on your page: **no installation, no script to
+write**. The bare screen is served by `play.html`, designed to be shown in an iframe (or a
+window).
+
+### Code generator
+
+👉 **[www.js-cpc.fr/embed.html](https://www.js-cpc.fr/embed.html)** — also in
+[French](https://www.js-cpc.fr/embed.html) and
+[Spanish](https://www.js-cpc.fr/es/embed.html).
+
+Pick the machine, the width and an optional game: the page prints the URL, the dimensions and
+two ready-to-copy snippets — an **iframe embed** and a **floating-window button**.
+
+### iframe embed
+
+```html
+<iframe
+  src="https://www.js-cpc.fr/play.html?game=https%3A%2F%2Fexample.com%2Fgame.dsk&cpctype=2&width=640"
+  width="640"
+  height="445"
+  style="border:0;display:block;max-width:100%;height:auto;aspect-ratio:783/544"
+  title="JS-CPC — Amstrad CPC emulator"
+  loading="lazy"
+  allow="autoplay"></iframe>
+```
+
+Without `game`, the iframe boots the BASIC of the selected model: the visitor can then load
+their own disk or type a program.
+
+### `play.html` URL parameters
+
+| Parameter | Values | Purpose |
+| :--- | :--- | :--- |
+| `game` | **Absolute** URL (`.dsk`, `.sna`, `.cpr`) | Media loaded at start-up. Its host must allow CORS. |
+| `cpctype` | `0` = CPC 464 · `1` = CPC 664 · `2` = CPC 6128 · `4` = CPC 6128+ | Emulated machine. Default: CPC 6128. |
+| `width` | 200 to 1600 (default `640`) | Screen width in pixels; the height follows the CPC ratio. |
+| `crop` | `1` | Crops to the active CPC area, without overscan (640/400 ratio). |
+| `lang` | `fr`, `en`, `es` | Language of the "Click to play" hint. |
+
+Integration notes:
+
+- **CORS**: a file served from another domain must answer with
+  `Access-Control-Allow-Origin`. Host the `.dsk` on the same domain to avoid any setup.
+- **Sound**: browsers block audio before a gesture. Sound starts on the first click inside the
+  iframe; nothing to code.
+- **Keyboard**: it follows the click in the embed. Arrow keys and space are captured by the
+  emulator as soon as the embed has focus.
+
+### Floating-window button
+
+To open the emulator above the page, without an address bar, load the integration script and
+call `JSCPCFloat.open(url, width, height)`:
+
+```html
+<button type="button"
+        onclick="JSCPCFloat.open('https://www.js-cpc.fr/play.html?cpctype=2', 640, 445)">
+  Play
+</button>
+<script src="https://www.js-cpc.fr/js/ui/pages/embed-float.js"></script>
+```
+
+The script also lives in this repository:
+[`SRC/ui/pages/embed-float.js`](SRC/ui/pages/embed-float.js).
+
+---
+
+## ✨ Highlights
+
+### 🚀 Performance
+
+- **Raw speed**: the *Batman Forever* demo runs above **400 FPS**, without WebAssembly.
+- **No build**: no Make, CMake or transpiler; the code is readable and editable in any browser.
+- **JIT-friendly**: simple structures, no per-frame allocation, emulation loop decoupled from
+  rendering (Canvas 2D or WebGPU).
+
+### 🎯 Accuracy
+
+- **ZEXALL**: the Z80 core passes all 67 conformance tests (registers, flags, documented and
+  undocumented opcodes).
+- **CRTC**: all four variants are emulated (HD6845S, UM6845R, MC6845, ASIC), including their
+  horizontal synchronisation differences.
+- **CPC+ / GX4000**: complete ASIC (4096-colour palette, 16×16 sprites, DMA, scroll), boot
+  from the system cartridge (FR, UK, ES) or a game cartridge `.CPR`.
+- **Peripherals**: µPD765 FDC, AMSDOS, tape, `.SNA` snapshots, Centronics printer.
+
+### 🏗️ Modular architecture
+
+| Module | Role |
+| :--- | :--- |
+| `core/cpu/Z80.js` | Complete, standalone Z80 processor |
+| `core/audio/AY38910.js` | AY-3-8912 (usable for MSX, Spectrum, arcade) |
+| `core/peripherals/FDC_Controller.js` | NEC µPD765 floppy disk controller |
+| `core/video/*` | CRTC, Gate Array, ASIC, pixel rendering |
+| `adapters/graphics/*` | Canvas 2D, WebGPU and filters (Sharp Bilinear, CRT, anti-staircase) |
+
+---
+
+## 🛠️ Specifications
+
+| Component | Details |
+| :--- | :--- |
+| **CPU** | Zilog Z80 (ZEXALL 67/67) |
+| **Video** | Gate Array, CPC+ ASIC, CRTC types 0–3, Canvas 2D / WebGPU |
+| **Audio** | AY-3-8912 through the Web Audio API (ABC stereo or mono) |
+| **Memory** | 64 / 128 KB, 512 KB expansion, CPC+ banking |
+| **Peripherals** | PPI 8255, FDC, 10×8 keyboard, joystick, printer |
+| **Formats** | `.dsk`, `.sna`, `.cpr`, `.cdt`/`.wav`, `.zip` |
+| **Machines** | CPC 464, 664, 6128, 464+, 6128+, GX4000 |
+
+---
+
+## 📂 Repository layout
+
+```text
+SRC/
+├── core/
+│   ├── cpu/          # Z80 (ZEXALL)
+│   ├── audio/        # AY-3-8910
+│   ├── video/        # MC6845, Gate Array, ASIC, Display
+│   ├── memory/       # RAM/ROM, banking, firmware loading
+│   ├── peripherals/  # FDC, DSK, tape, keyboard, snapshots, cartridges
+│   └── system/       # Config, Emulator_Core, Emulator_Setup, loader
+├── adapters/         # Canvas 2D, WebGPU, DOM, Web Audio
+├── tools/            # Parsers and utilities (ZIP, formatting, disassembler)
+├── libs/             # Third-party dependencies (inflate, JSZip)
+└── ui/               # Pages and integration (cpc-blank, play, embed-float, i18n)
+examples/cpc-minimal.html   # minimal page, reference <script> list
+scripts/sync-site.mjs       # SRC/ → site/js/ (website mirror)
+```
+
+`SRC/` is the **only hand-edited copy**: the website pages load their scripts through relative
+paths (`js/core/cpu/Z80.js`) and therefore consume a `site/js/` mirror, kept out of this
+repository. To work on the site:
+
+```bash
+node scripts/sync-site.mjs           # SRC/ → site/js/
+node scripts/sync-site.mjs --check   # verifies the mirror is identical
+```
+
+---
+
+## 🚀 Quick start (self-hosted)
+
+The engine relies on **global singletons** loaded in a strict dependency order; it exposes no
+`import` API. [`examples/cpc-minimal.html`](examples/cpc-minimal.html) gives the ordered list
+of `<script>` tags and a complete example.
+
+### 1. Required DOM elements
+
+```html
+<canvas id="screen" width="768" height="272"></canvas>
+<span id="status"></span>
+<span id="drivea-led"></span><span id="driveb-led"></span>
+<span id="tape-counter"></span>
+<select id="snapshot">
+  <option value="boot_cpc6128" selected>CPC 6128</option>
+  <option value="boot_cpc464">CPC 464</option>
+  <option value="boot_6128plus">CPC 6128+</option>
+</select>
+<!-- + the hidden fields listed in examples/cpc-minimal.html -->
+```
+
+`Emulator_Setup.js`, loaded last, calls `AppMain.reset()` then `AppMain.loadInitialRoms()` as
+soon as the DOM is ready: the BASIC prompt appears with no extra code, provided the `ROM/`
+files are present.
+
+### 2. Load a disk, a snapshot or a cartridge
+
+```javascript
+var xhr = new XMLHttpRequest();
+xhr.open('GET', '/DSK/myGame.dsk', true);
+xhr.responseType = 'arraybuffer';
+
+xhr.onload = function () {
+    if (xhr.status !== 200 && xhr.status !== 0) return;
+    var data = new Uint8Array(xhr.response);
+
+    // .DSK disk → drive A
+    Floppy_Drive_A.diskImage = DSK_Parser.parseFile(data);
+    CPC_INPUT.keyboard.autotype('RUN"myGame.bas\r');   // typed in sync with frames
+
+    // .SNA snapshot
+    // SNA_Parser.parseFile(data);
+    // Emulator_Core.resumeEmulator();
+
+    // CPC+ .CPR cartridge (game)
+    // window.files['AUTOLOAD/game.cpr'] = data;
+    // window.currentCprPath = 'AUTOLOAD/game.cpr';
+    // Emulator_Core.hardReset();
+};
+xhr.send();
+```
+
+### 3. Control the emulator
+
+```javascript
+Emulator_Core.pauseEmulator();
+Emulator_Core.resumeEmulator();
+Emulator_Core.hardReset();      // re-reads #snapshot (model) and reloads the ROMs
+Config_Manager.setVolume(80);   // 0–100
+toggleTurbo();                  // ×20, audio disabled automatically
+```
+
+### 4. Sound
+
+Browsers block an `AudioContext` before a user gesture. `UI_Manager.bindSoundButton()` (called
+by `Emulator_Setup.js`) arms the resume on the first gesture. On a page without that button:
+
+```javascript
+UI_Manager.bindAudioResume('pointerdown keydown');
+// or, from your own handler:
+await Audio_Output.Resume();
+Emulator_Core.resumeEmulator();
+```
+
+### 5. Expected `ROM/` tree
+
+```text
+ROM/
+├── english/  464.ROM  664.ROM  6128.ROM  BASIC1-0.ROM  BASIC1-1.ROM  CPC_PLUS.CPR
+├── french/   …  CPC_PLUS.CPR
+├── spanish/  …  CPC_PLUS.CPR
+├── 6128P.ROM          ← CPC+ OS (root, no per-language copy)
+├── AMSDOS_0.5.ROM
+└── AMSDOS_0.7.ROM     ← AMSDOS for the CPC+
+```
+
+The firmware language comes from the `firmware` cookie (`english` by default): it selects the
+ROM folder **and** the CPC+ system cartridge (`CPC_PLUS.CPR` of that folder). Changing the
+firmware from the settings window reloads the page — the firmware injects code and changes
+global state across dozens of objects, which used to be left inconsistent on a hot switch.
+
+---
+
+## 🛠️ Node.js usage — without a browser
+
+For cataloguing or command-line tools, the parsers can be used outside the engine: no ROM, no
+canvas and no audio are needed to read a `.DSK`, `.SNA` or `.CPR`. These modules are classic
+scripts (they declare a global, without `export`): they are not imported, they are evaluated
+(`vm.runInThisContext` with a `filename`).
+
+---
+
+## ✅ Z80 conformance
+
+[ZEXALL](https://github.com/agn453/ZEXALL) is the Z80 reference test suite: 67 tests covering
+every opcode, flag and documented or undocumented behaviour. The engine's core passes
+**67/67, 0 errors** (5,764,195,500 instructions, 14,116,426,828 T-states).
+
+ZEXALL checks *semantics* (registers, flags, memory), not *duration*: the T-state counting
+follows the engine's own internal-cycle model, which is enough to drive the CRTC and the
+display.
+
+---
+
+## 🌐 Live demo
+
+The complete implementation, with its interface, catalogue and integrations:
+
+👉 **[www.js-cpc.fr](https://www.js-cpc.fr)** — embed generator:
+**[embed.html](https://www.js-cpc.fr/embed.html)**
+
+---
+
+## 📜 Licence
+
+Released under the **MIT** licence: the CPU, audio, video and peripheral modules can be freely
+reused in your own projects.
+
+The Amstrad ROMs (firmware, BASIC, AMSDOS, system cartridges) are not distributed in this
+repository: Amstrad allows their redistribution with emulators, but you must obtain the files
+and comply with the licence that comes with them.
+
+---
+
+> **Why JS-CPC?** To put a complete Amstrad CPC in a web page — iframe embed, pop-up window or
+> embedded engine — without WebAssembly, without a build step and without heavy dependencies.

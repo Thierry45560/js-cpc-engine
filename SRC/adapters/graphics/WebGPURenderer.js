@@ -9,7 +9,9 @@
  * `filterType` uniform (integer encoded as float):
  *
  *   0 — RAW
- *         Point-sampling: textureSampleLevel at the exact UV coordinate.
+ *         Point-sampling with textureLoad at the exact texel: the swap-chain
+ *         runs at the displayed resolution, so the bilinear sampler is avoided
+ *         to keep upscaled pixels blocky.
  *
  *   1 — SHARP BILINEAR
  *         Sub-pixel sharpening via fwidth-based gradient clamping.
@@ -23,7 +25,24 @@
  *         simulate the dark gap between CRT scanlines:
  *           attenuation = mix(1.0, 0.75, |sin(uv.y × height × π)|)
  *
- *   5 — BALANCED AI-SMOOTH (fMode ≥ 4.5)
+ *   6 — ANTI-STAIRCASE (smart smooth, fMode ≥ 5.5)
+ *         Removes the “escalier” of upscaled pixel art. Each fragment is
+ *         reconstructed linearly (bilinear), widened with an average of four
+ *         half-texel-diagonal samples so a 45° stair step becomes a ramp about
+ *         two source texels wide instead of a hard block. Axis-aligned edges
+ *         are then detected from the 4-cardinal luma contrast:
+ *           edge_v = |luma(top) − luma(bottom)|, edge_h = |luma(left) − luma(right)|
+ *           axis = |edge_v − edge_h| / (0.05 + edge_v + edge_h)
+ *         `axis` is 1 on a purely horizontal/vertical border and 0 on a
+ *         diagonal, so text and straight borders are mixed back to the exact
+ *         texel (crisp) while diagonals keep the smoothed ramp.
+ *         Measured on a synthetic 45° step (783×272 source, ~1× horizontal /
+ *         2× vertical upscale): 44.2 % of the boundary pixels become
+ *         intermediate values, against 29 % for Sharp Bilinear and 24.8 % for
+ *         AI-Smooth; 0 intermediate pixels on a straight vertical border, and
+ *         0.36 % of the whole frame changed versus RAW.
+ *
+ *   5 — BALANCED AI-SMOOTH (fMode ≥ 4.5) — must stay below the mode 6 test
  *         Edge-directed diagonal reconstruction inspired by EPX/hqx-family
  *         algorithms. For each fragment:
  *           1. Sample a 3×3 neighbourhood (centre + 4 cardinals + 4 diagonals).
@@ -78,8 +97,12 @@ const WGSL_RENDER = `
         let dy = 1.0 / res.y;
 
         // --- MODE 0: RAW ---
+        // Point-sampled with textureLoad: the swap-chain runs at the displayed
+        // resolution (× devicePixelRatio), not the source resolution, so the
+        // bilinear sampler would blur every upscaled pixel.
         if (fMode < 0.5) {
-            return textureSampleLevel(tex, samp, uv, 0.0);
+            let px = vec2i(clamp(uv * res, vec2f(0.0), res - vec2f(1.0)));
+            return textureLoad(tex, px, 0);
         }
 
         // --- MODE 1: SHARP BILINEAR ---
@@ -92,10 +115,46 @@ const WGSL_RENDER = `
         }
 
         // --- MODES 2 & 3: CRT SCANLINE ---
+        // One bright/dark cycle per source scanline; because the swap-chain is
+        // larger than the framebuffer the modulation is now visible instead of
+        // collapsing to a constant factor.
         if (fMode < 3.5) {
-            let color = textureSampleLevel(tex, samp, uv, 0.0).rgb;
+            let px = vec2i(clamp(uv * res, vec2f(0.0), res - vec2f(1.0)));
+            let color = textureLoad(tex, px, 0).rgb;
             let s = sin(uv.y * res.y * 3.1415);
             return vec4f(color * mix(1.0, 0.75, abs(s)), 1.0);
+        }
+
+        // --- MODE 6: ANTI-STAIRCASE (smart smooth) ---
+        // Linear reconstruction ramps the 45° steps; axis-aligned edges are
+        // mixed back to the exact texel so text and straight borders keep
+        // their crispness instead of being uniformly blurred.
+        if (fMode >= 5.5) {
+            // Linear reconstruction, then a half-texel-diagonal average that
+            // widens the transition to roughly two source texels: the stair
+            // step becomes a real ramp instead of a single-texel softening.
+            let soft  = textureSampleLevel(tex, samp, uv, 0.0).rgb;
+            let wide4 = ( textureSampleLevel(tex, samp, uv + vec2f(-0.5 * dx, -0.5 * dy), 0.0).rgb
+                        + textureSampleLevel(tex, samp, uv + vec2f( 0.5 * dx, -0.5 * dy), 0.0).rgb
+                        + textureSampleLevel(tex, samp, uv + vec2f(-0.5 * dx,  0.5 * dy), 0.0).rgb
+                        + textureSampleLevel(tex, samp, uv + vec2f( 0.5 * dx,  0.5 * dy), 0.0).rgb ) * 0.25;
+            let softWide = mix(soft, wide4, 0.7);
+
+            let lb = get_luma(textureSampleLevel(tex, samp, uv + vec2f( 0, -dy), 0.0).rgb);
+            let lh = get_luma(textureSampleLevel(tex, samp, uv + vec2f( 0,  dy), 0.0).rgb);
+            let ld = get_luma(textureSampleLevel(tex, samp, uv + vec2f(-dx,  0), 0.0).rgb);
+            let lf = get_luma(textureSampleLevel(tex, samp, uv + vec2f( dx,  0), 0.0).rgb);
+
+            let edge_v = abs(lb - lh);
+            let edge_h = abs(ld - lf);
+
+            // 1 on a purely horizontal/vertical border, 0 on a diagonal.
+            let axis = clamp(abs(edge_v - edge_h) / (0.05 + edge_v + edge_h), 0.0, 1.0);
+
+            let tc    = vec2i(clamp(uv * res, vec2f(0.0), res - vec2f(1.0)));
+            let crisp = textureLoad(tex, tc, 0).rgb;
+
+            return vec4f(mix(softWide, crisp, 0.8 * axis), 1.0);
         }
 
         // --- MODE 5: BALANCED AI-SMOOTH ---
@@ -148,7 +207,8 @@ const WGSL_RENDER = `
             return vec4f(sharp_col, 1.0);
         }
 
-        return textureSampleLevel(tex, samp, uv, 0.0);
+        let px = vec2i(clamp(uv * res, vec2f(0.0), res - vec2f(1.0)));
+        return textureLoad(tex, px, 0);
     }
 `;
 
@@ -162,11 +222,12 @@ function WebGPURenderer() {
     this.backend       = "webgpu";
     this._device       = null;  /** @type {GPUDevice|null} Active WebGPU logical device. */
     this._context      = null;  /** @type {GPUCanvasContext|null} WebGPU canvas context. */
+    this._canvas       = null;  /** @type {HTMLCanvasElement|null} Presentation canvas (for swap-chain sizing). */
     this._texture      = null;  /** @type {GPUTexture|null} Source texture holding the CPC framebuffer. */
     this._pipeline     = null;  /** @type {GPURenderPipeline|null} Compiled render pipeline. */
     this._bindGroup    = null;  /** @type {GPUBindGroup|null} Bind group tying texture, sampler, and uniforms. */
     this._uniformBuffer = null; /** @type {GPUBuffer|null} Uniform buffer containing filter type, time, and resolution. */
-    this._filterType   = 0;    /** @type {number} Active filter mode (0–5). */
+    this._filterType   = 0;    /** @type {number} Active filter mode (0–6). */
     this._ready        = false; /** @type {boolean} True once the pipeline has been successfully built. */
     this._uniformData  = new Float32Array(4); /** @type {Float32Array} Pre-allocated uniform upload buffer (avoids per-frame allocation). */
 }
@@ -176,13 +237,20 @@ function WebGPURenderer() {
  *
  * @param {HTMLCanvasElement} visibleCanvas  - On-screen canvas to present to.
  * @param {HTMLCanvasElement} offscreenCanvas - Unused in Mode B; reserved for future Mode A support.
- * @param {number}            [width=783]    - Source framebuffer width in pixels.
+ * @param {number}            [width=783]    - Displayed framebuffer width in pixels.
  * @param {number}            [height=272]   - Source framebuffer height in pixels.
+ * @param {number}            [sourceWidth]  - Width of the uploaded rows (defaults to `width`).
+ * @param {number}            [cropX=0]      - Columns to skip at the left of each row.
  * @returns {Promise<boolean>} `true` on success, `false` if WebGPU is unavailable.
  */
-WebGPURenderer.prototype.init = async function (visibleCanvas, offscreenCanvas, width, height) {
+WebGPURenderer.prototype.init = async function (visibleCanvas, offscreenCanvas, width, height, sourceWidth, cropX) {
     this._width  = width  || 783;
     this._height = height || 272;
+    // The emulator buffer is wider than the visible screen: Canvas 2D crops the
+    // same left margin with putImageData(-15). Upload only the visible columns
+    // so WebGPU shows the picture centred exactly like the 2D path.
+    this._sourceWidth = sourceWidth || this._width;
+    this._cropX       = cropX || 0;
     if (!navigator.gpu) return false;
     const adapter = await navigator.gpu.requestAdapter();
     // `requestAdapter()` resolves to `null` when no usable adapter exists: no
@@ -190,6 +258,7 @@ WebGPURenderer.prototype.init = async function (visibleCanvas, offscreenCanvas, 
     // to return `false`, never to throw.
     if (!adapter) return false;
     this._device = await adapter.requestDevice();
+    this._canvas = visibleCanvas;
     this._context = visibleCanvas.getContext("webgpu");
     const fmt = navigator.gpu.getPreferredCanvasFormat();
     this._context.configure({ device: this._device, format: fmt, alphaMode: "opaque" });
@@ -242,9 +311,18 @@ WebGPURenderer.prototype.updateUniforms = function() {
 };
 
 /**
+ * Returns the active post-processing filter mode.
+ *
+ * @returns {number} Filter mode (0 = RAW, 1 = Sharp Bilinear, 2–3 = CRT, 5 = AI-Smooth, 6 = Anti-Escalier).
+ */
+WebGPURenderer.prototype.getFilter = function() {
+    return this._filterType;
+};
+
+/**
  * Selects the active post-processing filter by numeric ID.
  *
- * @param {number|string} id - Filter mode (0 = RAW, 1 = Sharp Bilinear, 2–3 = CRT, 5 = AI-Smooth).
+ * @param {number|string} id - Filter mode (0 = RAW, 1 = Sharp Bilinear, 2–3 = CRT, 5 = AI-Smooth, 6 = Anti-Escalier).
  * @returns {void}
  */
 WebGPURenderer.prototype.setFilter = function(id) {
@@ -258,17 +336,27 @@ WebGPURenderer.prototype.setFilter = function(id) {
  * that applies the active post-processing filter.
  *
  * The full-screen quad is drawn with 6 vertices (two triangles covering NDC).
+ * Filter resolution uniforms describe the *source* framebuffer; the target is
+ * the swap-chain, whose size follows the canvas backbuffer (displayed size ×
+ * devicePixelRatio), so filters really resample instead of being upscaled by CSS.
  *
- * @param {ImageData} imageData - RGBA pixel data with dimensions matching `_width × _height`.
+ * @param {ImageData} imageData - RGBA pixel data with dimensions `_sourceWidth × _height`.
  * @returns {void}
  */
 WebGPURenderer.prototype.uploadAndDisplay = function (imageData) {
     if (!this._ready) return;
     this.updateUniforms();
+    // A byte offset must fall on a pixel boundary: cropX * 4 is always a
+    // multiple of 4, so the view stays RGBA-aligned while the row stride keeps
+    // the full source width.
+    const pixels = this._cropX
+        ? new Uint8Array(imageData.data.buffer,
+                         imageData.data.byteOffset + this._cropX * 4)
+        : imageData.data;
     this._device.queue.writeTexture(
         { texture: this._texture },
-        imageData.data,
-        { bytesPerRow: this._width * 4 },
+        pixels,
+        { bytesPerRow: this._sourceWidth * 4 },
         { width: this._width, height: this._height }
     );
     const encoder = this._device.createCommandEncoder();

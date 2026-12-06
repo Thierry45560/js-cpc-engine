@@ -953,15 +953,24 @@ function resetTapeDisplay() {
         }
     };
 
+    /** Cached `#tape-motor-status`, looked up on the first real state change. */
+    let _motorRelayEl = null;
+
     const _origSetMotorRelay = TapeController.setMotorRelay.bind(TapeController);
     TapeController.setMotorRelay = function (state) {
+        // `setMotorRelay()` is called from the PPI write path. The firmware
+        // rewrites Port C on every keyboard scan, so this must stay free when
+        // the relay does not move: no DOM lookup, no style invalidation.
+        const before = TapeController.motorRelay;
         _origSetMotorRelay(state);
-        const el = document.getElementById('tape-motor-status');
-        if (el) {
-            el.textContent = state === 1 ? 'ON' : 'OFF';
-            el.classList.toggle('motor-on', state === 1);
-        }
+        if (TapeController.motorRelay === before) return;
+
+        if (!_motorRelayEl) _motorRelayEl = document.getElementById('tape-motor-status');
+        if (!_motorRelayEl) return;
+        _motorRelayEl.textContent = state === 1 ? 'ON' : 'OFF';
+        _motorRelayEl.classList.toggle('motor-on', state === 1);
     };
+
 
     const _origEjectTape = TapeController.ejectTape.bind(TapeController);
     TapeController.ejectTape = function () {
