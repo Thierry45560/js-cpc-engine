@@ -12,9 +12,37 @@ El motor es **modular**: el Z80, el AY o el controlador de disquete pueden extra
 reutilizarse por separado, y el emulador completo se integra en cualquier sitio web en unas
 pocas líneas — véase la sección **Integrar el emulador en su sitio**.
 
-Este repositorio contiene **solo el motor y sus dependencias**. El sitio
-[www.js-cpc.fr](https://www.js-cpc.fr) (páginas, catálogos, ROMs, discos, miniaturas) no está
-versionado aquí.
+Este repositorio contiene **el motor, el piloto de línea de comandos, las ROMs de Amstrad y
+sus dependencias**. El sitio [www.js-cpc.fr](https://www.js-cpc.fr) (páginas, catálogos,
+discos, miniaturas) no está versionado aquí.
+
+---
+
+## 📥 Obtener el código desde GitHub
+
+Requisitos: [Git](https://git-scm.com/) y [Node.js 18 o posterior](https://nodejs.org/).
+No hay dependencias npm que instalar.
+
+```bash
+git clone https://github.com/Thierry45560/js-cpc-engine.git
+cd js-cpc-engine
+node cpc-pilote.mjs --help
+```
+
+Para actualizar una copia ya clonada:
+
+```bash
+cd js-cpc-engine
+git pull
+```
+
+Sin Git, use el botón **Code → Download ZIP** de GitHub, descomprima el archivo y abra la
+carpeta obtenida.
+
+El repositorio contiene el motor (`SRC/`), el piloto (`cpc-pilote.mjs`) y las ROMs de Amstrad
+en `ROM/` (redistribuidas con el permiso de Amstrad, véase [`ROM/README.md`](ROM/README.md)).
+Los discos, snapshots y el sitio web no se versionan: aporte sus propias imágenes de disco
+(por ejemplo en `DSK/`).
 
 ---
 
@@ -131,7 +159,7 @@ El script también está en este repositorio:
 | **CPU** | Zilog Z80 (ZEXALL 67/67) |
 | **Vídeo** | Gate Array, ASIC del CPC+, CRTC tipos 0–3, Canvas 2D / WebGPU |
 | **Audio** | AY-3-8912 mediante Web Audio API (estéreo ABC o mono) |
-| **Memoria** | 64 / 128 KB, ampliación de 512 KB, banking del CPC+ |
+| **Memoria** | 64 / 128 KB, ampliaciones de 512 KB y 4 MB, banking del CPC+ |
 | **Periféricos** | PPI 8255, FDC, teclado 10×8, joystick, impresora |
 | **Formatos** | `.dsk`, `.sna`, `.cpr`, `.cdt`/`.wav`, `.zip` |
 | **Máquinas** | CPC 464, 664, 6128, 464+, 6128+, GX4000 |
@@ -141,20 +169,22 @@ El script también está en este repositorio:
 ## 📂 Estructura del repositorio
 
 ```text
+cpc-pilote.mjs              # piloto CLI sin interfaz (Node 18+, sin dependencias)
 SRC/
 ├── core/
 │   ├── cpu/          # Z80 (ZEXALL)
 │   ├── audio/        # AY-3-8910
 │   ├── video/        # MC6845, Gate Array, ASIC, Display
 │   ├── memory/       # RAM/ROM, banking, carga de firmwares
-│   ├── peripherals/  # FDC, DSK, cinta, teclado, snapshots, cartuchos
+│   ├── peripherals/  # FDC, DSK, cinta, teclado, lightgun, snapshots, cartuchos
 │   └── system/       # Config, Emulator_Core, Emulator_Setup, loader
 ├── adapters/         # Canvas 2D, WebGPU, DOM, Web Audio
 ├── tools/            # Analizadores y utilidades (ZIP, formato, desensamblador)
 ├── libs/             # Dependencias de terceros (inflate, JSZip)
-└── ui/               # Páginas e integración (cpc-blank, play, embed-float, i18n)
+└── ui/               # Páginas e integración (cpc-blank, debugger, play, embed-float, i18n)
 examples/cpc-minimal.html   # página mínima, lista de referencia de <script>
 scripts/sync-site.mjs       # SRC/ → site/js/ (espejo del sitio web)
+ROM/                        # ROMs de Amstrad (firmware, BASIC, AMSDOS, CPC+) — véase ROM/README.md
 ```
 
 `SRC/` es la **única copia editada a mano**: las páginas del sitio cargan sus scripts por rutas
@@ -260,6 +290,9 @@ de ROMs **y** el cartucho de sistema del CPC+ (`CPC_PLUS.CPR` de esa carpeta). C
 firmware desde la ventana de configuración recarga la página — el firmware inyecta código y
 modifica el estado global de decenas de objetos, que un cambio en caliente dejaba incoherente.
 
+Las ROMs de esta carpeta están incluidas en el repositorio con el permiso de Amstrad — véase
+[`ROM/README.md`](ROM/README.md).
+
 ---
 
 ## 🛠️ Uso con Node.js — sin navegador
@@ -268,6 +301,46 @@ Para catalogación o herramientas de línea de comandos, los analizadores se ext
 no hacen falta ROM, ni canvas, ni audio para leer un `.DSK`, un `.SNA` o un `.CPR`. Estos
 módulos son scripts clásicos (declaran un global, sin `export`): no se importan, se evalúan
 (`vm.runInThisContext` con un `filename`).
+
+### Desarrollo y depuración — el piloto de línea de comandos `cpc-pilote.mjs`
+
+```bash
+node cpc-pilote.mjs --help
+```
+
+Muestra todas las opciones y algunos ejemplos. `node cpc-pilote.mjs` sin opción también
+muestra la ayuda.
+
+Herramientas de desarrollo y depuración: puntos de ruptura (PC, registro, opcode, memoria),
+paso a paso, desensamblado, lectura/escritura de memoria, traza de accesos, historial de
+instrucciones, registros, snapshots y extracción de sprites/sonido.
+
+El piloto **no es un programa interactivo**: cada ejecución aplica las opciones en el orden
+en que están escritas y después termina y devuelve el control a la consola. `--run` no es
+obligatorio para arrancar: solo pide ejecutar hasta el siguiente punto de ruptura o hasta
+`--timeout` (30 segundos emulados por defecto). Sin `--run`, solo `--wait`, `--key`,
+`--ticks`… hacen avanzar la máquina.
+
+Para detenerlo limpiamente: el piloto termina solo al final del comando (y reescribe el estado
+`--cpc` si lo hay); un error de opción lo termina con un código distinto de cero. Durante una
+ejecución larga, **Ctrl+C** lo interrumpe de inmediato, pero el estado `--cpc` no se reescribe
+en ese caso — divida el trabajo en comandos más cortos para conservarlo.
+
+El piloto busca el motor en `js/` si existe (sitio), si no en `SRC/` (este repositorio). Lee
+las ROMs en `ROM/` en la raíz, donde ya se facilitan en este repositorio.
+
+```bash
+# Una sola línea: disco, comando tecleado, espera, captura
+node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\r' --wait 10 --screenshot pantalla.ppm
+
+# Un CPC virtual guardado en un archivo de un comando a otro
+node cpc-pilote.mjs --cpc juego.cpc --new --dsk DSK/PHX.DSK
+node cpc-pilote.mjs --cpc juego.cpc --type 'RUN"PHX.\r' --wait 10
+node cpc-pilote.mjs --cpc juego.cpc --bp-pc BE35 --run --dump
+```
+
+Referencia completa (puntos de ruptura, memoria, ASIC, sprites, audio YM/WAV, snapshots,
+creación de discos…): `node cpc-pilote.mjs --help`.
 
 ---
 
@@ -297,9 +370,12 @@ La implementación completa, con interfaz, catálogo e integraciones:
 Proyecto bajo licencia **MIT**: los módulos de CPU, audio, vídeo y periféricos pueden
 reutilizarse libremente en sus propios proyectos.
 
-Las ROMs de Amstrad (firmware, BASIC, AMSDOS, cartuchos de sistema) no se distribuyen en este
-repositorio: Amstrad autoriza su redistribución con emuladores, pero debe obtener los archivos
-y respetar la licencia que los acompaña.
+Las ROMs de Amstrad (firmware, BASIC, AMSDOS, cartuchos de sistema) están incluidas en `ROM/`
+con el permiso concedido por Amstrad plc a los autores de emuladores (Cliff Lawson, 1999):
+los mensajes de copyright no se modifican, no se cobra nada por las ROMs y Amstrad conserva
+sus derechos de autor. Parte del código CPC (Locomotive BASIC, AMSDOS) es copyright de
+Locomotive Software. Véase [`ROM/README.md`](ROM/README.md) para la cita completa. Los
+juegos, discos, cintas y snapshots no se distribuyen en este repositorio.
 
 ---
 

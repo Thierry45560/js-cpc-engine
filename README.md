@@ -12,9 +12,9 @@ Le moteur est **modulaire** : le Z80, l'AY ou le contrôleur de disquette peuven
 extraits et réutilisés seuls, et l'émulateur entier s'intègre dans n'importe quel site
 en quelques lignes — voir la section **Intégrer l'émulateur sur votre site**.
 
-Ce dépôt contient **uniquement le moteur, le pilote en ligne de commande et leurs
-dépendances**. Le site [www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, ROMs,
-disquettes, miniatures) n'est pas versionné ici.
+Ce dépôt contient **le moteur, le pilote en ligne de commande, les ROMs Amstrad et leurs
+dépendances**. Le site [www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, disquettes,
+miniatures) n'est pas versionné ici.
 
 ---
 
@@ -39,10 +39,10 @@ git pull
 Sans Git, sur GitHub, bouton **Code → Download ZIP**, puis décompressez l'archive et
 placez-vous dans le dossier obtenu.
 
-Le dépôt ne contient que le moteur (`SRC/`) et le pilote (`cpc-pilote.mjs`). Les ROMs
-Amstrad, les disquettes et le site ne sont pas versionnés : pour exécuter réellement un
-programme avec le pilote, placez vos fichiers dans `ROM/` à la racine du dépôt
-(voir l'arborescence attendue plus bas).
+Le dépôt contient le moteur (`SRC/`), le pilote (`cpc-pilote.mjs`) et les ROMs Amstrad dans
+`ROM/` (redistribuées sous la permission d'Amstrad, voir [`ROM/README.md`](ROM/README.md)).
+Les disquettes, snapshots et le site ne sont pas versionnés : fournissez vos propres
+images de disquette (par exemple dans `DSK/`).
 
 ---
 
@@ -183,6 +183,7 @@ SRC/
 └── ui/               # Pages et intégration (cpc-blank, debugger, play, embed-float, i18n)
 examples/cpc-minimal.html   # page minimale, liste de référence des <script>
 scripts/sync-site.mjs       # SRC/ → site/js/ (miroir du site web)
+ROM/                        # ROMs Amstrad (firmware, BASIC, AMSDOS, CPC+) — voir ROM/README.md
 ```
 
 `SRC/` est la **seule copie éditée à la main** : les pages du site chargent leurs scripts
@@ -297,7 +298,7 @@ aucune ROM, aucun canvas, aucun audio n'est nécessaire pour lire un `.DSK`, un 
 `.CPR`. Ces modules sont des scripts classiques (ils déclarent un global, sans `export`) :
 ils ne s'importent pas, ils s'évaluent (`vm.runInThisContext` avec un `filename`).
 
-### Pilote en ligne de commande `cpc-pilote.mjs`
+### Développement et débogage — pilote en ligne de commande `cpc-pilote.mjs`
 
 ```bash
 node cpc-pilote.mjs --help
@@ -305,6 +306,10 @@ node cpc-pilote.mjs --help
 
 Affiche toutes les options et quelques exemples. `node cpc-pilote.mjs` sans option affiche
 aussi l'aide.
+
+Outils de développement et de débogage : points d'arrêt (PC, registre, opcode, mémoire),
+pas à pas, désassemblage, lecture/écriture mémoire, trace des accès, historique des
+instructions, registres, snapshots et extraction de sprites/son.
 
 Le pilote **n'est pas un programme interactif** : chaque lancement exécute les options dans
 l'ordre où elles sont écrites, puis s'arrête et rend la main. `--run` n'est pas obligatoire
@@ -318,8 +323,7 @@ exécution longue, **Ctrl+C** l'interrompt immédiatement, mais l'état `--cpc` 
 réécrit — découpez le travail en commandes plus courtes pour le conserver.
 
 Le pilote cherche le moteur dans `js/` s'il existe (site), sinon dans `SRC/` (ce dépôt).
-Il lit les ROMs dans `ROM/` à la racine : copiez-y les fichiers Amstrad nécessaires avant
-la première exécution.
+Il lit les ROMs dans `ROM/` à la racine, où elles sont déjà fournies dans ce dépôt.
 
 ```bash
 # Une seule ligne : disquette, commande tapée, attente, capture
@@ -362,9 +366,12 @@ L'implémentation complète, avec interface, catalogue et intégrations :
 Projet sous licence **MIT** : les modules CPU, audio, vidéo et périphériques peuvent être
 réutilisés librement dans vos propres projets.
 
-Les ROMs Amstrad (firmware, BASIC, AMSDOS, cartouches système) ne sont pas distribuées dans
-ce dépôt : Amstrad autorise leur redistribution avec les émulateurs, mais vous devez vous
-procurer les fichiers et respecter la licence qui les accompagne.
+Les ROMs Amstrad (firmware, BASIC, AMSDOS, cartouches système) sont incluses dans `ROM/`
+sous la permission donnée par Amstrad plc aux auteurs d'émulateurs (Cliff Lawson, 1999) :
+les messages de copyright ne sont pas modifiés, aucune somme n'est demandée pour les ROMs,
+et Amstrad conserve son copyright. Une partie du code CPC (Locomotive BASIC, AMSDOS) est
+copyright Locomotive Software. Voir [`ROM/README.md`](ROM/README.md) pour la citation
+complète. Les jeux, disquettes, cassettes et snapshots ne sont pas distribués dans ce dépôt.
 
 ---
 
