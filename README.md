@@ -12,9 +12,37 @@ Le moteur est **modulaire** : le Z80, l'AY ou le contrôleur de disquette peuven
 extraits et réutilisés seuls, et l'émulateur entier s'intègre dans n'importe quel site
 en quelques lignes — voir la section **Intégrer l'émulateur sur votre site**.
 
-Ce dépôt contient **uniquement le moteur et ses dépendances**. Le site
-[www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, ROMs, disquettes, miniatures)
-n'est pas versionné ici.
+Ce dépôt contient **uniquement le moteur, le pilote en ligne de commande et leurs
+dépendances**. Le site [www.js-cpc.fr](https://www.js-cpc.fr) (pages, catalogues, ROMs,
+disquettes, miniatures) n'est pas versionné ici.
+
+---
+
+## 📥 Récupérer le code depuis GitHub
+
+Prérequis : [Git](https://git-scm.com/) et [Node.js 18 ou plus](https://nodejs.org/).
+Aucune dépendance npm à installer.
+
+```bash
+git clone https://github.com/Thierry45560/js-cpc-engine.git
+cd js-cpc-engine
+node cpc-pilote.mjs --help
+```
+
+Pour mettre à jour une copie déjà clonée :
+
+```bash
+cd js-cpc-engine
+git pull
+```
+
+Sans Git, sur GitHub, bouton **Code → Download ZIP**, puis décompressez l'archive et
+placez-vous dans le dossier obtenu.
+
+Le dépôt ne contient que le moteur (`SRC/`) et le pilote (`cpc-pilote.mjs`). Les ROMs
+Amstrad, les disquettes et le site ne sont pas versionnés : pour exécuter réellement un
+programme avec le pilote, placez vos fichiers dans `ROM/` à la racine du dépôt
+(voir l'arborescence attendue plus bas).
 
 ---
 
@@ -130,7 +158,7 @@ Le script est également dans ce dépôt : [`SRC/ui/pages/embed-float.js`](SRC/u
 | **CPU** | Zilog Z80 (ZEXALL 67/67) |
 | **Vidéo** | Gate Array, ASIC CPC+, CRTC types 0–3, Canvas 2D / WebGPU |
 | **Audio** | AY-3-8912 via Web Audio API (stéréo ABC ou mono) |
-| **Mémoire** | 64 / 128 Ko, extension 512 Ko, banking CPC+ |
+| **Mémoire** | 64 / 128 Ko, extension 512 Ko et 4 Mo, banking CPC+ |
 | **Périphériques** | PPI 8255, FDC, clavier 10×8, joystick, imprimante |
 | **Formats** | `.dsk`, `.sna`, `.cpr`, `.cdt`/`.wav`, `.zip` |
 | **Machines** | CPC 464, 664, 6128, 464+, 6128+, GX4000 |
@@ -140,18 +168,19 @@ Le script est également dans ce dépôt : [`SRC/ui/pages/embed-float.js`](SRC/u
 ## 📂 Structure du dépôt
 
 ```text
+cpc-pilote.mjs              # pilote CLI sans interface (Node 18+, aucune dépendance)
 SRC/
 ├── core/
 │   ├── cpu/          # Z80 (ZEXALL)
 │   ├── audio/        # AY-3-8910
 │   ├── video/        # MC6845, Gate Array, ASIC, Display
 │   ├── memory/       # RAM/ROM, banking, chargement des firmwares
-│   ├── peripherals/  # FDC, DSK, cassette, clavier, snapshots, cartouches
+│   ├── peripherals/  # FDC, DSK, cassette, clavier, lightgun, snapshots, cartouches
 │   └── system/       # Config, Emulator_Core, Emulator_Setup, loader
 ├── adapters/         # Canvas 2D, WebGPU, DOM, Web Audio
 ├── tools/            # Parseurs et utilitaires (ZIP, formatage, désassembleur)
 ├── libs/             # Dépendances tierces (inflate, JSZip)
-└── ui/               # Pages et intégration (cpc-blank, play, embed-float, i18n)
+└── ui/               # Pages et intégration (cpc-blank, debugger, play, embed-float, i18n)
 examples/cpc-minimal.html   # page minimale, liste de référence des <script>
 scripts/sync-site.mjs       # SRC/ → site/js/ (miroir du site web)
 ```
@@ -267,6 +296,43 @@ Pour du catalogage ou des outils en ligne de commande, les parseurs s'extraient 
 aucune ROM, aucun canvas, aucun audio n'est nécessaire pour lire un `.DSK`, un `.SNA` ou un
 `.CPR`. Ces modules sont des scripts classiques (ils déclarent un global, sans `export`) :
 ils ne s'importent pas, ils s'évaluent (`vm.runInThisContext` avec un `filename`).
+
+### Pilote en ligne de commande `cpc-pilote.mjs`
+
+```bash
+node cpc-pilote.mjs --help
+```
+
+Affiche toutes les options et quelques exemples. `node cpc-pilote.mjs` sans option affiche
+aussi l'aide.
+
+Le pilote **n'est pas un programme interactif** : chaque lancement exécute les options dans
+l'ordre où elles sont écrites, puis s'arrête et rend la main. `--run` n'est pas obligatoire
+pour démarrer : il demande seulement d'exécuter jusqu'au prochain point d'arrêt ou jusqu'à
+`--timeout` (30 secondes émulées par défaut). Sans `--run`, seules `--wait`, `--key`,
+`--ticks`… font avancer la machine.
+
+Pour arrêter proprement : le pilote s'arrête seul en fin de commande (et réécrit l'état
+`--cpc` s'il y en a un) ; une erreur d'option le termine avec un code non nul. Pendant une
+exécution longue, **Ctrl+C** l'interrompt immédiatement, mais l'état `--cpc` n'est alors pas
+réécrit — découpez le travail en commandes plus courtes pour le conserver.
+
+Le pilote cherche le moteur dans `js/` s'il existe (site), sinon dans `SRC/` (ce dépôt).
+Il lit les ROMs dans `ROM/` à la racine : copiez-y les fichiers Amstrad nécessaires avant
+la première exécution.
+
+```bash
+# Une seule ligne : disquette, commande tapée, attente, capture
+node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\r' --wait 10 --screenshot ecran.ppm
+
+# Un CPC virtuel conservé dans un fichier d'une commande à l'autre
+node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
+node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\r' --wait 10
+node cpc-pilote.mjs --cpc jeu.cpc --bp-pc BE35 --run --dump
+```
+
+Référence complète (points d'arrêt, mémoire, ASIC, sprites, audio YM/WAV, snapshots,
+création de disquettes…) : `node cpc-pilote.mjs --help`.
 
 ---
 

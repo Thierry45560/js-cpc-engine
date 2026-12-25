@@ -4,7 +4,7 @@
  *              action buttons on the right. Simulates the CPC joystick key events.
  *              Includes the Wake Lock API to keep the screen awake.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — Amstrad in your browser
+ * @project     JS-CPC V2 — Amstrad in your browser
  */
 
 'use strict';
@@ -221,7 +221,7 @@ var VirtualJoystick = (function () {
     }
 
     /* -----------------------------------------------------------------------
-       CONSTRUCTION DU DOM
+       DOM CONSTRUCTION
        ----------------------------------------------------------------------- */
     function _build() {
         /* -- Main container ------------------------------------------------- */

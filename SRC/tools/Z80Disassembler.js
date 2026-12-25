@@ -2,7 +2,7 @@
  * @file Z80Disassembler.js
  * @module Z80Disassembler
  *
- * Z80 disassembler for the debug panel of cpc-blank.html.
+ * Z80 disassembler for the debug panel of emulateur-amstrad-cpc.html.
  *
  * The caller supplies a memory read function: the disassembler knows neither the
  * bus nor the machine state, it only translates bytes, which makes it reusable on

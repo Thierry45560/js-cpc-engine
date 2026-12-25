@@ -208,14 +208,17 @@ const SNA_Parser = {
     },
 
     /**
-     * Serialises the current emulator state to a SNA v2 byte stream.
+     * Serialises the current emulator state to a SNA byte stream (v2 by default).
      * Produces a 256-byte header followed by either 64 KB or 128 KB of RAM.
      * The layout mirrors parseFile() — same offsets, opposite direction.
-     * Pauses the emulator before reading to ensure a consistent state.
+     * With `{ version: 3 }` it also writes the v3 extended fields (CRTC
+     * counters, sync flags, drive track ids) used by input replay snapshots.
+     * @param {{version?: number}} [options] - Serialisation options.
      * @returns {Uint8Array|null} SNA file bytes, or null if serialisation failed.
      */
-    saveFile() {
+    saveFile(options) {
         try {
+            const version = (options && options.version === 3) ? 3 : 2;
             const dumpSizeKb  = (Memory_Manager.ramData.length >= 131072) ? 128 : 64;
             const dumpSizeB   = dumpSizeKb * 1024;
             this.dumpSizeBytes = dumpSizeB;
@@ -227,7 +230,7 @@ const SNA_Parser = {
             // Signature and version
             const sig = "MV - SNA";
             for (let i = 0; i < 8; i++) sna[i] = sig.charCodeAt(i);
-            sna[16] = 2;
+            sna[16] = version;
 
             // Z80 registers
             sna[17] = CPU_Z80.r8[6]; sna[18] = CPU_Z80.r8[7];
@@ -290,16 +293,38 @@ const SNA_Parser = {
                 |  (PPI_8255.dirCUpper & 0x01);
 
             // PSG AY-3-8910
-            sna[90] = PSG_Sound_AY38910.selectedRegister & 0xFF;
+            // The AY-3-8910 keeps its state under Regs_Main / Sel_Reg_Index
+            // (kept as aliases for older callers that read `registers`).
+            const psgRegs = PSG_Sound_AY38910.Regs_Main || PSG_Sound_AY38910.registers;
+            sna[90] = (PSG_Sound_AY38910.Sel_Reg_Index ?? PSG_Sound_AY38910.selectedRegister ?? 0) & 0xFF;
             for (let i = 0; i <= 15; i++) {
-                sna[91 + i] = (PSG_Sound_AY38910.registers !== undefined
-                               && PSG_Sound_AY38910.registers[i] !== undefined)
-                    ? (PSG_Sound_AY38910.registers[i] & 0xFF) : 0;
+                sna[91 + i] = (psgRegs && psgRegs[i] !== undefined) ? (psgRegs[i] & 0xFF) : 0;
             }
 
             // Dump size and machine type
             dv.setUint16(107, dumpSizeKb, true);
             sna[109] = (typeof Machine_Type !== 'undefined') ? (Machine_Type & 0xFF) : 2;
+
+            // v3 extended state — read back by parseFile() when version === 3.
+            if (version === 3) {
+                sna[156] = Floppy_Controller_FDC.motorOn ? 1 : 0;
+                sna[157] = Floppy_Drive_A.trackId & 0xFF;
+                sna[158] = Floppy_Drive_B.trackId & 0xFF;
+                sna[169] = CRTC_Manager.hcc_counter & 0xFF;
+                sna[171] = CRTC_Manager.vcc & 0xFF;
+                sna[172] = CRTC_Manager.vlc_crtc & 0xFF;
+                sna[173] = CRTC_Manager.vtac_counter & 0xFF;
+                sna[174] = CRTC_Manager.hsyncCounter & 0xFF;
+                sna[175] = CRTC_Manager.vsc_counter & 0xFF;
+                sna[176] = (Palette_Colors.vsyncActive ? 1 : 0)
+                         | (Palette_Colors.hsyncActive ? 2 : 0)
+                         | (CRTC_Manager.vblankActive ? 0x80 : 0);
+                if (Palette_Colors.vsyncActive) {
+                    sna[178] = (2 - (Palette_Colors.interruptDelay & 3)) & 0xFF;
+                }
+                sna[179] = Palette_Colors.scanlineCounter & 0xFF;
+                sna[181] = Palette_Colors.gaIntStatus & 0xFF;
+            }
 
             // RAM dump, then the optional "CPC+" chunk
             sna.set(Memory_Manager.ramData.subarray(0, dumpSizeB), 256);
@@ -355,7 +380,7 @@ const SNA_Parser = {
         for (let addr = 0x2800; addr <= 0x2805; addr++) payload[pos++] = ASIC_Manager.read(addr);
 
         // Lower-ROM select byte, then padding
-        payload[pos++] = Memory_Manager.asicRomSelect & 0xFF;
+        payload[pos++] = ROM_Manager.asicRomSelect & 0xFF;
         pos++;
 
         // Unused registers 0x2808–0x280F
@@ -694,9 +719,15 @@ const Snapshot_Manager = {
      * Used by the Quick Save button / F5 shortcut: the SNA bytes end up in
      * `_quickSaveCallback` and are restored later by SNA_Parser.parseFile().
      * The emulator is paused during serialisation, as in takeSnapshot().
+     *
+     * The capture is also written to IndexedDB (Save_Slots) so it survives a
+     * tab close, and mirrored into `window._quickSlot` for the F8 path of the
+     * game pages.
+     *
+     * @param {number} [slot=1] - Persistent slot to write (1 … Save_Slots.SLOTS).
      * @returns {Uint8Array|null} Captured SNA bytes, or null on failure.
      */
-    requestQuickSave() {
+    requestQuickSave(slot = 1) {
         let snaData = null;
 
         if (typeof Emulator_Core !== 'undefined' && typeof SNA_Parser !== 'undefined') {
@@ -707,6 +738,15 @@ const Snapshot_Manager = {
                 Emulator_Core.resumeEmulator();
             }
             if (snaData) this.currentSnapshot = snaData;
+        }
+
+        if (snaData) {
+            window._quickSlot = snaData;
+            if (typeof Save_Slots !== 'undefined') {
+                Save_Slots.save(slot, snaData).catch(function (err) {
+                    console.warn('[Save_Slots]', err.message);
+                });
+            }
         }
 
         if (typeof this._quickSaveCallback === 'function') {
@@ -865,12 +905,360 @@ const Snapshot_Manager = {
 
 
 // ---------------------------------------------------------------------------
+// Save_Slots — persistent snapshots
+// ---------------------------------------------------------------------------
+
+/**
+ * @namespace Save_Slots
+ * @description Keeps quick saves in IndexedDB so they survive a tab close,
+ * with several slots per game.
+ *
+ * Records are keyed by `gameId|slot`. The game id is the media file of the
+ * page (`window.JSCPC_GAME.file`, e.g. "PHX.DSK"), so all slots of one game
+ * stay grouped, whatever the page language or URL. Pages without a game
+ * descriptor fall back to their file name.
+ */
+const Save_Slots = {
+
+    DB_NAME: 'jscpc-saves',
+    STORE:   'slots',
+    VERSION: 1,
+
+    /** @type {number} Number of slots offered per game. */
+    SLOTS:   5,
+
+    /** @type {IDBDatabase|null} Cached connection. */
+    _db: null,
+
+    /**
+     * Identifier of the current game.
+     * @returns {string}
+     */
+    gameId() {
+        if (window.JSCPC_GAME && window.JSCPC_GAME.file) return String(window.JSCPC_GAME.file);
+        const page = (location.pathname.split('/').pop() || 'console');
+        return page.replace(/\.html?$/i, '');
+    },
+
+    /**
+     * Opens (and upgrades) the IndexedDB database.
+     * @returns {Promise<IDBDatabase>}
+     */
+    _open() {
+        if (this._db) return Promise.resolve(this._db);
+        if (typeof indexedDB === 'undefined') {
+            return Promise.reject(new Error('IndexedDB indisponible'));
+        }
+        const self = this;
+        return new Promise(function (resolve, reject) {
+            const req = indexedDB.open(self.DB_NAME, self.VERSION);
+            req.onupgradeneeded = function () {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(self.STORE)) {
+                    db.createObjectStore(self.STORE, { keyPath: 'key' });
+                }
+            };
+            req.onsuccess = function () { self._db = req.result; resolve(self._db); };
+            req.onerror   = function () { reject(req.error); };
+        });
+    },
+
+    /**
+     * Key of a slot for the current game.
+     * @param {number} slot
+     * @returns {string}
+     */
+    _key(slot) { return this.gameId() + '|' + slot; },
+
+    /**
+     * Stores one snapshot.
+     * @param {number} slot  - Slot number (1 … SLOTS).
+     * @param {Uint8Array} bytes - SNA bytes.
+     * @param {string} [label] - Optional label (media name).
+     * @returns {Promise<boolean>}
+     */
+    save(slot, bytes, label) {
+        const self = this;
+        const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        return this._open().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                const tx = db.transaction(self.STORE, 'readwrite');
+                tx.objectStore(self.STORE).put({
+                    key:   self._key(slot),
+                    game:  self.gameId(),
+                    slot:  slot,
+                    label: label || null,
+                    time:  Date.now(),
+                    bytes: copy
+                });
+                tx.oncomplete = function () { resolve(true); };
+                tx.onerror    = function () { reject(tx.error); };
+            });
+        });
+    },
+
+    /**
+     * Reads one snapshot.
+     * @param {number} slot
+     * @returns {Promise<Uint8Array|null>}
+     */
+    load(slot) {
+        const self = this;
+        return this._open().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                const req = db.transaction(self.STORE, 'readonly')
+                    .objectStore(self.STORE).get(self._key(slot));
+                req.onsuccess = function () {
+                    resolve(req.result ? new Uint8Array(req.result.bytes) : null);
+                };
+                req.onerror = function () { reject(req.error); };
+            });
+        });
+    },
+
+    /**
+     * Lists the occupied slots of the current game.
+     * @returns {Promise<Array<{slot:number, time:number}>>}
+     */
+    list() {
+        const self = this;
+        return this._open().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                const req = db.transaction(self.STORE, 'readonly')
+                    .objectStore(self.STORE).getAll();
+                req.onsuccess = function () {
+                    const game = self.gameId();
+                    resolve((req.result || [])
+                        .filter(function (e) { return e.game === game; })
+                        .sort(function (a, b) { return a.slot - b.slot; }));
+                };
+                req.onerror = function () { reject(req.error); };
+            });
+        });
+    },
+
+    /**
+     * Deletes one slot of the current game.
+     * @param {number} slot
+     * @returns {Promise<boolean>}
+     */
+    remove(slot) {
+        const self = this;
+        return this._open().then(function (db) {
+            return new Promise(function (resolve, reject) {
+                const tx = db.transaction(self.STORE, 'readwrite');
+                tx.objectStore(self.STORE).delete(self._key(slot));
+                tx.oncomplete = function () { resolve(true); };
+                tx.onerror    = function () { reject(tx.error); };
+            });
+        });
+    },
+
+    /**
+     * Restores the most recent slot into `window._quickSlot`, so F8 works
+     * again after the tab was closed and the page reloaded.
+     * @returns {Promise<boolean>}
+     */
+    restoreQuickSlot() {
+        return this.list().then(function (entries) {
+            if (!entries.length) return false;
+            let best = entries[0];
+            for (const e of entries) if (e.time > best.time) best = e;
+            return Save_Slots.load(best.slot).then(function (bytes) {
+                if (!bytes) return false;
+                window._quickSlot = bytes;
+                return true;
+            });
+        }).catch(function (err) {
+            console.warn('[Save_Slots]', err.message);
+            return false;
+        });
+    }
+};
+
+
+/**
+ * @namespace Save_Slots_UI
+ * @description Small floating panel listing the persistent save slots.
+ * Injected on pages that expose the F5/F8 buttons, so every game sheet gets
+ * it without touching the generated pages.
+ */
+const Save_Slots_UI = {
+
+    /** @type {HTMLElement|null} Panel container. */
+    _panel: null,
+
+    /** @type {number} Slot targeted by the next import. */
+    _importSlot: 1,
+
+    /**
+     * Injects the toggle button and the panel if the page supports quick saves.
+     * @returns {void}
+     */
+    mount() {
+        if (document.getElementById('save-slots-toggle')) return;
+        if (!document.getElementById('btn-quicksave')) return;
+
+        const toggle = document.createElement('button');
+        toggle.id = 'save-slots-toggle';
+        toggle.type = 'button';
+        toggle.textContent = '💾';
+        toggle.title = 'Sauvegardes (F5 / F8) — plusieurs emplacements';
+        toggle.setAttribute('aria-label', 'Sauvegardes');
+        toggle.style.cssText = 'position:fixed;left:14px;bottom:14px;z-index:9998;' +
+            'width:38px;height:38px;border-radius:50%;border:1px solid #444;' +
+            'background:#1b1b1b;color:#fff;font-size:17px;cursor:pointer;' +
+            'box-shadow:0 2px 8px rgba(0,0,0,.5)';
+        toggle.addEventListener('click', function () { Save_Slots_UI.toggle(); });
+        document.body.appendChild(toggle);
+
+        const panel = document.createElement('div');
+        panel.id = 'save-slots-panel';
+        panel.style.cssText = 'position:fixed;left:14px;bottom:60px;z-index:9999;' +
+            'width:250px;max-width:calc(100vw - 28px);background:#161616;color:#eee;' +
+            'border:1px solid #444;border-radius:10px;padding:10px 12px;display:none;' +
+            'font:12px/1.4 system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.6)';
+        panel.innerHTML = '<div style="display:flex;justify-content:space-between;' +
+            'align-items:center;margin-bottom:6px"><strong>Sauvegardes</strong>' +
+            '<span id="save-slots-game" style="opacity:.6;font-size:11px"></span></div>' +
+            '<div id="save-slots-list"></div>' +
+            '<div style="margin-top:8px;opacity:.6;font-size:11px">F5 enregistre, F8 recharge. ' +
+            'Les emplacements sont conserves dans le navigateur.</div>';
+        document.body.appendChild(panel);
+        this._panel = panel;
+
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.sna';
+        input.id = 'save-slots-import';
+        input.style.display = 'none';
+        input.addEventListener('change', function () {
+            const file = input.files && input.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function (e) {
+                Save_Slots.save(Save_Slots_UI._importSlot, new Uint8Array(e.target.result))
+                    .then(function () { Save_Slots_UI.refresh(); Save_Slots_UI._info('Slot ' + Save_Slots_UI._importSlot + ' importe'); })
+                    .catch(function (err) { Save_Slots_UI._info(err.message, true); });
+            };
+            reader.readAsArrayBuffer(file);
+            input.value = '';
+        });
+        document.body.appendChild(input);
+
+        this.refresh();
+    },
+
+    /** Shows or hides the panel. */
+    toggle() {
+        if (!this._panel) return;
+        const visible = this._panel.style.display !== 'none';
+        this._panel.style.display = visible ? 'none' : 'block';
+        if (!visible) this.refresh();
+    },
+
+    /**
+     * Short user feedback: page toast when available, console otherwise.
+     * @param {string}  msg
+     * @param {boolean} [isError]
+     */
+    _info(msg, isError) {
+        if (typeof window.toast === 'function') window.toast((isError ? '✗ ' : '✔ ') + msg, isError ? 'error' : 'ok');
+        else console.log('[Save_Slots]', msg);
+    },
+
+    /** Rebuilds the slot list from IndexedDB. */
+    refresh() {
+        Save_Slots.list().then(function (entries) {
+            const bySlot = {};
+            for (const e of entries) bySlot[e.slot] = e;
+
+            const game = document.getElementById('save-slots-game');
+            if (game) game.textContent = Save_Slots.gameId();
+
+            const list = document.getElementById('save-slots-list');
+            if (!list) return;
+            list.replaceChildren();
+
+            for (let slot = 1; slot <= Save_Slots.SLOTS; slot++) {
+                const entry = bySlot[slot];
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;align-items:center;gap:4px;margin:3px 0';
+
+                const label = document.createElement('span');
+                label.style.cssText = 'flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+                label.textContent = 'Slot ' + slot + (entry
+                    ? ' · ' + new Date(entry.time).toLocaleString()
+                    : ' · vide');
+                row.appendChild(label);
+
+                const mk = (text, title, fn) => {
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.textContent = text;
+                    b.title = title;
+                    b.style.cssText = 'background:#2a2a2a;color:#eee;border:1px solid #444;' +
+                        'border-radius:5px;padding:2px 6px;cursor:pointer;font-size:12px';
+                    b.addEventListener('click', fn);
+                    return b;
+                };
+
+                row.appendChild(mk('💾', 'Enregistrer dans ce slot', function () {
+                    Snapshot_Manager.requestQuickSave(slot);
+                    setTimeout(function () { Save_Slots_UI.refresh(); }, 300);
+                }));
+                row.appendChild(mk('📂', 'Charger ce slot', function () {
+                    Save_Slots.load(slot).then(function (bytes) {
+                        if (!bytes) { Save_Slots_UI._info('Slot ' + slot + ' vide', true); return; }
+                        window._quickSlot = bytes;
+                        Snapshot_Manager.loadSnapshot(bytes);
+                        Save_Slots_UI._info('Slot ' + slot + ' charge');
+                    }).catch(function (err) { Save_Slots_UI._info(err.message, true); });
+                }));
+                row.appendChild(mk('⬇', 'Exporter en .sna', function () {
+                    Save_Slots.load(slot).then(function (bytes) {
+                        if (!bytes) { Save_Slots_UI._info('Slot ' + slot + ' vide', true); return; }
+                        const a = document.createElement('a');
+                        const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+                        a.href = url;
+                        a.download = Save_Slots.gameId().replace(/\.[^.]+$/, '') + '-slot' + slot + '.sna';
+                        document.body.appendChild(a);
+                        a.click();
+                        setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 100);
+                    });
+                }));
+                row.appendChild(mk('⬆', 'Importer un .sna dans ce slot', function () {
+                    Save_Slots_UI._importSlot = slot;
+                    document.getElementById('save-slots-import')?.click();
+                }));
+                row.appendChild(mk('🗑', 'Supprimer ce slot', function () {
+                    Save_Slots.remove(slot).then(function () { Save_Slots_UI.refresh(); });
+                }));
+
+                list.appendChild(row);
+            }
+        }).catch(function (err) {
+            const list = document.getElementById('save-slots-list');
+            if (list) list.textContent = 'IndexedDB indisponible : ' + err.message;
+        });
+    }
+};
+
+
+// ---------------------------------------------------------------------------
 // DOM bindings
 // ---------------------------------------------------------------------------
 
 (function () {
     function demarrer() {
     UI_Manager.bindSnapshot();
+
+    // Persistent saves: the panel exists only on pages that provide F5/F8
+    // (game sheets, demos, console).
+    if (document.getElementById('btn-quicksave')) {
+        Save_Slots.restoreQuickSlot();
+        Save_Slots_UI.mount();
+    }
     };
 
     // Replacement for `$(document).ready(fn)`.

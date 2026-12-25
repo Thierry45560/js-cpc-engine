@@ -48,6 +48,17 @@
  *   A 4th-order Butterworth low-pass (12 kHz) therefore runs on the *PSG-rate*
  *   signal, before decimation. The 12 kHz biquad in the worklet then only
  *   polishes what is left after the decimation and cannot undo aliasing.
+ *
+ * Buffer management:
+ *
+ *   The main thread feeds samples in bursts driven by its pacing timer (about
+ *   10 ms per tick, up to 50 ms after a stall), while the audio thread consumes
+ *   them continuously. The worklet therefore prefills 40 ms before starting
+ *   playback (silence until then; queued samples are kept whole, so short
+ *   sounds are delayed, never dropped), keeps the level near that target with
+ *   a gentle ±1 % playback-rate adjustment (dead-band ±15 ms, fractional
+ *   interpolation), and on overflow discards the oldest stereo frame instead
+ *   of the newest so latency stays bounded.
  */
 
 "use strict";
@@ -77,14 +88,32 @@ class CPCAudioProcessor extends AudioWorkletProcessor {
     constructor() {
         super();
 
-        // Ring buffer — 16 384 floats ≈ 185 ms @ 44.1 kHz stereo.
+        // Ring buffer — 32 768 floats = 16 384 stereo frames ≈ 370 ms @ 44.1 kHz.
         // BUF_SIZE is a power of two so BUF_MASK can replace all modulo ops.
-        this.BUF_SIZE  = 16384;
-        this.BUF_MASK  = 16383;     // 0x3FFF = BUF_SIZE - 1
+        this.BUF_SIZE  = 32768;
+        this.BUF_MASK  = 32767;     // 0x7FFF = BUF_SIZE - 1
         this.ringBuf   = new Float32Array(this.BUF_SIZE);
-        this.wIdx      = 0;         // write index
-        this.rIdx      = 0;         // read index
+        this.wIdx      = 0;         // write index (float, always even: stereo frame)
+        this.rIdx      = 0;         // read index (float, always even: stereo frame)
         this.available = 0;         // number of floats currently in the buffer
+
+        // Low-water prefill: playback only starts once this much audio has
+        // queued up (40 ms). The host loop feeds samples in bursts (one
+        // setInterval tick ≈ 10 ms, up to 50 ms after a stall), so starting
+        // at an empty buffer made the first host hiccup drop to silence.
+        // While below the target, output stays silent and nothing is dropped:
+        // short sounds are queued and played whole once the target is reached.
+        this.prefillFloats = Math.round(sampleRate * 0.040) * 2;
+        this.playing       = false;
+        this.readFrac      = 0;     // fractional position between two frames
+
+        // Gentle level control (dead-band ±15 ms, ±1 % playback rate): keeps
+        // the buffer near its target after a stall or clock drift without
+        // modulating pitch on normal tick jitter.
+        this.deadbandFloats = Math.round(sampleRate * 0.015) * 2;
+        this.rateK          = 1 / (sampleRate * 0.8);
+        this.MIN_RATE       = 0.99;
+        this.MAX_RATE       = 1.01;
 
         // Independent DC-blocker state per channel
         this.dcL = { x1: 0, y1: 0 };
@@ -102,22 +131,31 @@ class CPCAudioProcessor extends AudioWorkletProcessor {
                 const d    = data.data;
                 const mask = this.BUF_MASK;
                 let   w    = this.wIdx;
+                let   r    = this.rIdx;
                 let   av   = this.available;
                 const buf  = this.ringBuf;
                 const size = this.BUF_SIZE;
 
-                for (let i = 0; i < d.length; i++) {
-                    if (av < size) {
-                        buf[w] = d[i];
-                        w = (w + 1) & mask;
-                        av++;
+                // Complete stereo frames only, so dropping the oldest frame
+                // on overflow never swaps left and right channels.
+                for (let i = 0; i + 1 < d.length; i += 2) {
+                    if (av >= size) {
+                        r = (r + 2) & mask;
+                        av -= 2;
                     }
+                    buf[w] = d[i];
+                    buf[(w + 1) & mask] = d[i + 1];
+                    w = (w + 2) & mask;
+                    av += 2;
                 }
                 this.wIdx      = w;
+                this.rIdx      = r;
                 this.available = av;
 
             } else if (data.type === ${MSG_RESET}) {
                 this.wIdx = this.rIdx = this.available = 0;
+                this.readFrac = 0;
+                this.playing  = false;
             }
         };
     }
@@ -159,24 +197,65 @@ class CPCAudioProcessor extends AudioWorkletProcessor {
         const out = outputs[0];
         if (!out || !out[0]) return true;
 
-        const mask = this.BUF_MASK;
-        const buf  = this.ringBuf;
-        let   r    = this.rIdx;
-        let   av   = this.available;
+        const mask   = this.BUF_MASK;
+        const fmask  = this.BUF_MASK >> 1;   // frame mask (BUF_SIZE / 2 - 1)
+        const buf    = this.ringBuf;
+        const count  = out[0].length;
+        let   r      = this.rIdx >> 1;       // frame index
+        let   av     = this.available;
 
-        for (let i = 0; i < out[0].length; i++) {
-            if (av >= 2) {
-                let l  = buf[r]; r = (r + 1) & mask;
-                let rr = buf[r]; r = (r + 1) & mask;
-                av -= 2;
+        // Wait for the prefill target before starting playback (and after a
+        // reset). The queued samples are kept as-is: nothing is skipped.
+        if (!this.playing) {
+            if (av >= this.prefillFloats) {
+                this.playing = true;
+            } else {
+                for (let i = 0; i < count; i++) { out[0][i] = 0; out[1][i] = 0; }
+                this.rIdx = r << 1;
+                this.available = av;
+                return true;
+            }
+        }
+
+        // Gentle rate control, only outside the dead-band: consuming slightly
+        // slower refills a low buffer, slightly faster drains a high one.
+        const err = av - this.prefillFloats;
+        let rate = 1;
+        if (err > this.deadbandFloats) {
+            rate = 1 + Math.min(this.MAX_RATE - 1, (err - this.deadbandFloats) * this.rateK);
+        } else if (err < -this.deadbandFloats) {
+            rate = 1 - Math.min(1 - this.MIN_RATE, (-err - this.deadbandFloats) * this.rateK);
+        }
+
+        let frac = this.readFrac;
+        for (let i = 0; i < count; i++) {
+            if (av >= 4) {
+                // Linear interpolation between the current frame and the next
+                // one smooths the fractional read position (stay near rate 1).
+                const b0 = (r << 1) & mask;
+                const b1 = ((r + 1) & fmask) << 1;
+                const cL = buf[b0],     cR = buf[b0 | 1];
+                const nL = buf[b1],     nR = buf[b1 | 1];
+                const l  = cL + (nL - cL) * frac;
+                const rr = cR + (nR - cR) * frac;
                 out[0][i] = this._lp(this._dc(l,  this.dcL), this.lpL);
                 out[1][i] = this._lp(this._dc(rr, this.dcR), this.lpR);
+
+                frac += rate;
+                const whole = frac | 0;      // floor, rate is always > 0
+                frac -= whole;
+                r = (r + whole) & fmask;
+                av -= whole * 2;
             } else {
+                // Starved: emit silence for the missing frames, but keep
+                // playing so playback resumes as soon as samples arrive
+                // (no extra prefill pause that would delay short sounds).
                 out[0][i] = out[1][i] = 0;
             }
         }
 
-        this.rIdx      = r;
+        this.rIdx      = r << 1;
+        this.readFrac  = frac;
         this.available = av;
         return true;
     }

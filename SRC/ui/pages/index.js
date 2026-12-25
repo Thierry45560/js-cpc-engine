@@ -3,7 +3,7 @@
  * @description Home page script: dynamic footer year and a random
  *              CPC/Z80/Amstrad quote.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — Amstrad in your browser
+ * @project     JS-CPC V2 — Amstrad in your browser
  */
 
 'use strict';
@@ -42,7 +42,7 @@ var PHRASES = [
     'La fréquence d\'horloge du Z80 dans le CPC est de 4 MHz exactement.',
     'BORDER 26 : \' Change la couleur du bord en vert.',
     'Le CPC 6128 dispose de deux banques RAM de 64 Ko commutables.',
-    'REM -- JS CPC V2 : 100% JavaScript, 0 plugin requis.',
+    'REM -- JS-CPC V2 : 100% JavaScript, 0 plugin requis.',
     'IX et IY sont les registres d\'index 16 bits exclusifs au Z80.',
     'CHAIN MERGE"PART2.BAS",1000',
     'Le format DSK est un standard d\'image de disquette 3 pouces CPC.',
@@ -96,7 +96,7 @@ var PHRASES_EN = [
     'The Z80 clock in the CPC runs at exactly 4 MHz.',
     'BORDER 26 : \' Turns the border green.',
     'The CPC 6128 has two switchable 64 KB RAM banks.',
-    'REM -- JS CPC V2: 100% JavaScript, 0 plugins required.',
+    'REM -- JS-CPC V2: 100% JavaScript, 0 plugins required.',
     'IX and IY are the 16-bit index registers exclusive to the Z80.',
     'CHAIN MERGE"PART2.BAS",1000',
     'The DSK format is the standard 3-inch CPC disk image.',
@@ -119,8 +119,63 @@ var PHRASES_EN = [
     'DRAW TO ANGLE 90,100 : \' Relative plotting in Logo mode.'
 ];
 
+var PHRASES_ES = [
+    "10 PRINT \"HELLO, WORLD!\" : GOTO 10",
+    "RUN\"BATMAN.BAS",
+    "El Z80 tiene 158 instrucciones — el 8080 solo tenía 78.",
+    "LOAD\"\"",
+    "Alan Sugar vendió sus primeros autorradios con 14 años desde su puesto de mercado.",
+    "MODE 0: 160x200 píxeles, 16 colores simultáneos.",
+    "MODE 1: 320x200 píxeles, 4 colores simultáneos.",
+    "MODE 2: 640x200 píxeles, 2 colores simultáneos.",
+    "El CPC 6128 tiene exactamente 65.536 bytes de RAM de usuario.",
+    "MOVE 200,200 : DRAW 300,300",
+    "El registro alternativo AF' es invisible pero ahorra ciclos.",
+    "PRINT HEX$(65535) : ' Resultado: FFFF",
+    "DIM A(10) : FOR I=1 TO 10 : A(I)=I*I : NEXT I",
+    "El chip AY-3-8912 del CPC genera 3 canales de tono + 3 de ruido.",
+    "SOUND 1,200,100,15",
+    "El CPC 464 se lanzó en Francia el 1 de junio de 1984.",
+    "MERGE\"BASIC.BAS",
+    "El CPC+ incorpora un ASIC capaz de gestionar sprites por hardware.",
+    "INK 0,0 : INK 1,26 : PAPER 0 : PEN 1",
+    "Más de 3 millones de CPC vendidos en Europa entre 1984 y 1990.",
+    "CALL &BC0E : ' Llamada a la ROM BASIC — ejecuta un comando del sistema.",
+    "El Z80 puede direccionar 64 KB de memoria directamente (bus de 16 bits).",
+    "Amstrad compró Sinclair Research en 1986 por 5 millones de libras.",
+    "POKE &C000, 85 : PEEK(&C000) devuelve 85.",
+    "El CPC genera una interrupción cada 52 líneas de barrido.",
+    "OPENIN\"DATA.DAT\" : LINE INPUT#9, L$ : CLOSEIN",
+    "El reloj del Z80 en el CPC funciona a exactamente 4 MHz.",
+    "BORDER 26 : ' Cambia el borde a verde.",
+    "El CPC 6128 dispone de dos bancos de RAM de 64 KB conmutables.",
+    "REM -- JS-CPC V2: 100% JavaScript, 0 plugins necesarios.",
+    "IX e IY son los registros de índice de 16 bits exclusivos del Z80.",
+    "CHAIN MERGE\"PART2.BAS\",1000",
+    "El formato DSK es el estándar de imagen de disquete de 3 pulgadas del CPC.",
+    "SPEED KEY 50,30 : ' Repetición rápida del teclado.",
+    "El CRTC (6845) controla la generación de vídeo del CPC fotograma a fotograma.",
+    "CLEAR : ' Reinicia todas las variables BASIC.",
+    "Amstrad vendió 1 millón de CPC 464 en solo 6 meses.",
+    "RESUME NEXT : ' Reanuda la ejecución tras un error.",
+    "El bus del Z80 está sincronizado por el CRTC — la CPU se detiene durante el acceso a vídeo.",
+    "AFTER 50,1 GOSUB 1000 : ' Temporizador software de BASIC del CPC.",
+    "La paleta completa del CPC ofrece 27 colores únicos.",
+    "DEFINT A-Z : ' Fuerza todos los enteros — BASIC más rápido.",
+    "El CPC 6128 Plus introduce 4096 colores gracias a su ASIC.",
+    "TAG : TAGOFF : ' Modo de texto gráfico del CPC.",
+    "El Z80 ejecuta una media de 1 millón de instrucciones por segundo a 4 MHz.",
+    "SYMBOL AFTER 240 : ' Redefine los caracteres de usuario.",
+    "Alan Sugar se convirtió en Lord Sugar por decreto real en 2009.",
+    "EVERY 100,2 GOSUB 500 : ' Interrupción periódica de BASIC.",
+    "El GX4000 es la única consola de juegos que Amstrad produjo (1990).",
+    "DRAW TO ANGLE 90,100 : ' Trazado relativo en modo Logo."
+];
+
 if (document.documentElement.lang === 'en') {
     PHRASES = PHRASES_EN;
+} else if (document.documentElement.lang === 'es') {
+    PHRASES = PHRASES_ES;
 }
 
 /**

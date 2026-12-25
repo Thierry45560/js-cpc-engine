@@ -30,7 +30,7 @@ let isPaused = true;
  */
 const BOOT_IDS = new Set([
   "boot_cpc464", "boot_cpc664", "boot_cpc6128",
-  "boot_464plus", "boot_6128plus"
+  "boot_464plus", "boot_6128plus", "boot_gx4000"
 ]);
 
 
@@ -45,8 +45,9 @@ const BOOT_IDS = new Set([
 // Why requestAnimationFrame for display?
 //   In turbo mode, display() would be called hundreds of times per second.
 //   putImageData() is expensive (GPU upload). We decouple it from the CPU
-//   loop and let rAF push pixels to the screen at ≤ 60 Hz, synchronised
-//   with the monitor's VSync.
+//   loop: rAF requests at most one frame per host refresh, rendered in full
+//   from frame start to frame end and uploaded only at that boundary
+//   (synchronised with the monitor's VSync, with no mixed frames).
 // ---------------------------------------------------------------------------
 
 /** @type {MessagePort|null} MessageChannel port 1 (sends messages to itself via port 2). */
@@ -57,8 +58,15 @@ let _turboMcPort2     = null;
 let _turboRafId       = null;
 /** @type {Function|null} Original Video_Hardware.display() saved before turbo patches it. */
 let _turboOrigDisplay = null;
+/** @type {boolean} Set by the rAF loop when the host display wants a fresh frame. */
+let _turboFrameRequested = false;
 /** @type {number} Cumulative virtual frame count rendered in turbo mode (for stats). */
 let virtualFrameCount = 0;
+
+// Module references cached once for executeTicks() (avoids global lookups at
+// every instruction). Initialised lazily on the first call.
+let _hpPal = null, _hpDsm = null, _hpCrtc = null, _hpZ80 = null;
+let _hpIo = null, _hpTape = null, _hpAudio = null, _hpCfg = null;
 
 
 /**
@@ -68,8 +76,10 @@ let virtualFrameCount = 0;
  * Patch strategy for display():
  *   - The original display() is saved in _turboOrigDisplay.
  *   - The replacement fills the pixel buffer (internal state consistency)
- *     but skips the expensive putImageData / GPU upload.
- *   - The rAF callback performs the actual screen upload at 60 Hz.
+ *     but only uploads (putImageData / GPU) at end-of-frame boundaries.
+ *   - The rAF callback requests one complete frame per host refresh; frames
+ *     not requested are skipped entirely (skipVideo), so the canvas never
+ *     shows scanlines assembled from two different moments.
  *   - turboStop() restores the original display().
  */
 function turboStart() {
@@ -85,6 +95,19 @@ function turboStart() {
   mc.port2.postMessage(null);
 
   _turboOrigDisplay = Video_Hardware.display;
+  // Skip the rest of the frame in progress so only complete frames are shown.
+  Video_Hardware.skipVideo = true;
+  _turboFrameRequested = true;
+
+  const upload = (vh) => {
+    const gpu = window._cpcGpuRenderer;
+    if (gpu) {
+      gpu.uploadAndDisplay(vh.imageData);
+    } else {
+      vh.canvasCtx.putImageData(vh.imageData, -15, 0);
+    }
+    vh.notifyFrame();
+  };
 
   Video_Hardware.display = function () {
     virtualFrameCount++;
@@ -92,19 +115,25 @@ function turboStart() {
 
     const start = Math.max(this.pixelIndex, Display_Sync_Manager.lineBufferOffset);
     this.pixelBuffer32.fill(this.opaqueAlpha, start < 0 ? 0 : start);
-  };
 
-  const gpu = window._cpcGpuRenderer;
+    if (!this.skipVideo) {
+      // A complete frame has just been rendered from frame start to here:
+      // upload it so the canvas never shows a mix of two frames.
+      upload(this);
+      // Keep rendering only if the host asked for another frame meanwhile.
+      this.skipVideo = !_turboFrameRequested;
+    } else if (_turboFrameRequested) {
+      // Current frame may be partial (turbo started mid-frame or skipped):
+      // render the next complete frame instead of showing pieces of this one.
+      this.skipVideo = false;
+    }
+    _turboFrameRequested = false;
+  };
 
   const rafLoop = () => {
     if (!Config_Manager.turboMode) return;
-
-    if (gpu) {
-      gpu.uploadAndDisplay(Video_Hardware.imageData);
-    } else {
-      Video_Hardware.canvasCtx.putImageData(Video_Hardware.imageData, -15, 0);
-    }
-
+    // Request one complete frame; it is uploaded at its end-of-frame boundary.
+    _turboFrameRequested = true;
     _turboRafId = requestAnimationFrame(rafLoop);
   };
   _turboRafId = requestAnimationFrame(rafLoop);
@@ -118,6 +147,8 @@ function turboStop() {
   if (_turboMcPort1) { _turboMcPort1.onmessage = null; _turboMcPort1 = null; }
   _turboMcPort2 = null;
   if (_turboRafId !== null) { cancelAnimationFrame(_turboRafId); _turboRafId = null; }
+  _turboFrameRequested = false;
+  Video_Hardware.skipVideo = false;
   if (_turboOrigDisplay) {
     Video_Hardware.display = _turboOrigDisplay;
     _turboOrigDisplay = null;
@@ -125,28 +156,55 @@ function turboStop() {
 }
 
 /**
- * Toggles turbo mode on or off from the UI.
- * When toggled while the emulator is running, the active loop is replaced
- * immediately without pausing; when toggled while paused, the change takes
- * effect on the next resumeEmulator() call.
+ * Status-bar label for the current speed selection.
+ * @returns {string}
  */
-function toggleTurbo() {
-  Config_Manager.turboMode = !Config_Manager.turboMode;
-  const isRunning = window.statusElement && !window.statusElement.innerHTML.includes("Paused");
+function turboStatusText() {
+  const speed = Config_Manager.turboSpeed;
+  if (speed === 100) return "Running";
+  const label = Config_Manager.turboSpeedLabel();
+  return (speed > 0 && speed < 100) ? `⏪ ${label}` : `⚡ TURBO ${label}`;
+}
 
-  if (isRunning) {
+/**
+ * Changes the turbo speed selection: 50, 100, 200, 400, or 0 for Max
+ * (uncapped MessageChannel loop).
+ *
+ * 50/100/200/400 use wall-clock pacing scaled by the chosen factor, so the
+ * selected speed is honoured exactly and sounds/video stay in normal mode.
+ * Max uses the uncapped turbo loop with rAF-throttled display.
+ * When changed while running the active loop is replaced immediately; while
+ * paused the choice is applied on the next resumeEmulator() call.
+ *
+ * @param {number|string} speed - Target percentage or "max".
+ * @returns {void}
+ */
+function setTurboSpeed(speed) {
+  let s = (speed === "max" || speed === 0) ? 0 : parseInt(speed, 10);
+  if (![0, 50, 100, 200, 400].includes(s)) s = 100;
+
+  Config_Manager.turboSpeed = s;
+  Config_Manager.turboMode  = (s === 0 && !isPaused);
+  if (typeof setCookie === "function" &&
+      (typeof Config_Manager.isConsoleMode !== "function" || Config_Manager.isConsoleMode())) {
+    setCookie("turbospeed", s === 0 ? "max" : String(s), 365);
+  }
+
+  if (!isPaused) {
     turboStop();
     if (_emulationLoopTimer) { clearInterval(_emulationLoopTimer); _emulationLoopTimer = null; }
 
-    if (Config_Manager.turboMode) {
+    if (s === 0) {
       turboStart();
-      window.statusElement.innerHTML = "⚡ TURBO";
     } else {
       _emulationLoopTimer = Config_Manager.limitSpeed
         ? setInterval(Emulator_Core.loopFast, 10)
         : setInterval(Emulator_Core.loopFast,  1);
-      window.statusElement.innerHTML = "Running";
+      resetPacing();
     }
+  }
+  if (!isPaused && window.statusElement) {
+    window.statusElement.innerHTML = turboStatusText();
   }
 }
 
@@ -160,6 +218,52 @@ let _emulationLoopTimer = null;
 
 /** @type {number|null} Handle for the FPS update interval. */
 let _fpsUpdateTimer = null;
+
+// ---------------------------------------------------------------------------
+// Wall-clock pacing of the main loop
+//
+// Why not a fixed chunk per setInterval tick?
+//   `setInterval(fn, 10)` does not fire every 10.0 ms: each callback is
+//   scheduled relative to the previous one, and the browser adds its own
+//   latency (clamped minimum, timer coalescing, busy compositor). Measured in
+//   Firefox: ~10.5 ms per tick. With a fixed 10 000 T-state chunk the emulator
+//   therefore ran at 10 000 / 10.5 ms ≈ 952 000 T-states/s instead of the
+//   nominal 1 000 000, i.e. 47.5 fps instead of 50 — and every host hiccup
+//   (key auto-repeat, GC, audio) permanently lowered the count instead of
+//   being caught up on the next tick.
+//
+// How it works:
+//   Each call measures the time actually elapsed since the previous one and
+//   emulates exactly the T-states that are due over that interval. A short
+//   stall is caught up on the following ticks; a long one (background tab) is
+//   capped by MAX_CATCHUP_TICKS — both the per-call chunk and the accumulated
+//   backlog — so the emulator neither freezes the UI replaying several seconds
+//   at once nor runs above nominal speed for minutes once the tab is back.
+// ---------------------------------------------------------------------------
+
+/** Emulated T-states per real second when speed is limited (50 fps × 20 000). */
+const NOMINAL_TICKS_PER_SECOND = 1_000_000;
+
+/** Emulated T-states a single call may catch up on after a stall (50 ms). */
+const MAX_CATCHUP_TICKS = 50_000;
+
+/** @type {number} performance.now() of the previous paced call (0 = unset). */
+let _pacingLastTime = 0;
+
+/** @type {number} Fractional T-states accumulated but not emulated yet. */
+let _pacingDebt = 0;
+
+/**
+ * Restarts the pacing clock from now, discarding any accumulated delay.
+ * Called whenever the loop is (re)started: resuming after a pause, leaving
+ * turbo mode, or resetting the machine must not replay the time spent paused.
+ *
+ * @returns {void}
+ */
+function resetPacing() {
+  _pacingLastTime = 0;
+  _pacingDebt = 0;
+}
 
 const Emulator_Core = {
 
@@ -177,16 +281,63 @@ const Emulator_Core = {
   // -- Main loop -------------------------------------------------------------
 
   /**
-   * Executes a block of T-states and is called periodically by setInterval.
-   * Normal mode: 10 000 T-states per call (≈ 10 ms of emulated time at 1 MHz).
+   * Emulates the T-states that are due and is called periodically by setInterval.
+   * Speed-limited mode: the chunk is derived from the wall-clock time elapsed
+   * since the previous call (≈ 1000 T-states per ms, i.e. 50 fps), capped at
+   * MAX_CATCHUP_TICKS so a long stall cannot freeze the UI while replaying it.
+   * Uncapped mode: 10 000 T-states per call, as fast as the timer allows.
    * Turbo mode:  200 000 T-states per call (×20 multiplier to saturate the JS engine).
    */
   loopFast() {
-    const core   = Emulator_Core;
-    const z80    = CPU_Z80;
-    const chunk  = Config_Manager.turboMode ? 200_000 : 10_000;
+    const core = Emulator_Core;
+    const z80  = CPU_Z80;
+    let chunk;
+
+    if (Config_Manager.turboMode) {
+      chunk = 200_000;
+    } else if (Config_Manager.limitSpeed) {
+      // Wall-clock paced: emulate what the elapsed real time is worth.
+      const now = (typeof performance !== "undefined" && performance.now)
+        ? performance.now()
+        : Date.now();
+      if (_pacingLastTime === 0) {
+        _pacingLastTime = now;
+        return;
+      }
+      const elapsed = now - _pacingLastTime;
+      _pacingLastTime = now;
+      // A negative elapsed time means the clock was adjusted: start over.
+      if (elapsed <= 0) { _pacingDebt = 0; return; }
+
+      const speedFactor = (Config_Manager.turboSpeed > 0) ? (Config_Manager.turboSpeed / 100) : 1;
+      _pacingDebt += elapsed * (NOMINAL_TICKS_PER_SECOND / 1000) * speedFactor;
+      // Cap the backlog itself, not only the chunk: a background tab throttles
+      // this timer to ~1 Hz, so a few minutes away leave a debt of hundreds of
+      // millions of T-states. Capping only the chunk replayed that debt at
+      // MAX_CATCHUP_TICKS per 10 ms tick — 5× nominal speed, i.e. ~250 fps for
+      // over a minute after returning to the tab — instead of discarding it.
+      if (_pacingDebt > MAX_CATCHUP_TICKS) _pacingDebt = MAX_CATCHUP_TICKS;
+      chunk = Math.floor(_pacingDebt);
+      if (chunk < 1) return;   // less than one T-state due yet
+      _pacingDebt -= chunk;
+    } else {
+      const speedFactor = (Config_Manager.turboSpeed > 0) ? (Config_Manager.turboSpeed / 100) : 1;
+      chunk = Math.max(1, Math.floor(10_000 * speedFactor));
+    }
+
     const target = core.tStates + chunk;
-    while (core.tStates < target) z80.exec();
+    // Optional breakpoint checker installed by the console debugger. It is
+    // null while no breakpoint is set: the hot loop pays one comparison.
+    const pointArret = window.JSCPC_BP_CHECK || null;
+    // Input replay hook: called before each instruction while a replay is
+    // active so recorded matrix changes land at their exact T-state.
+    const replayTick = window.JSCPC_REPLAY_TICK || null;
+    while (core.tStates < target) {
+      // A breakpoint stops the chunk before its instruction executes.
+      if (pointArret !== null && pointArret(z80.regPC)) break;
+      if (replayTick !== null) replayTick();
+      z80.exec();
+    }
   },
 
   /**
@@ -197,7 +348,9 @@ const Emulator_Core = {
    *   2. Z80 memory/I/O contention arbitration
    *   3. CRTC HSync generation and border rendering
    *   4. Tape motor and bit stream (every 8 T-states)
-   *   5. PSG audio sample generation (every 8 T-states, skipped in turbo)
+   *   5. PSG audio sample generation (every 8 T-states; skipped when sound is
+   *      off and in turbo speeds >100% or Max, unless "Keep sound in turbo" is
+   *      enabled — 50% slow motion keeps normal audio)
    *   6. ASIC DMA channel execution (CPC+ only)
    *
    * Two inner loops exist to avoid the DMA branch on standard CPC models,
@@ -211,14 +364,28 @@ const Emulator_Core = {
    * @param {number} count - Number of T-states to simulate.
    */
   executeTicks(count) {
-    const pal   = Palette_Colors;
-    const dsm   = Display_Sync_Manager;
-    const crtc  = CRTC_Manager;
-    const z80   = CPU_Z80;
-    const io    = IO_Manager;
-    const tape  = TapeController;
-    const audio = Audio_Output;
-    const cfg   = Config_Manager;
+    if (_hpPal === null) {
+      _hpPal   = Palette_Colors;
+      _hpDsm   = Display_Sync_Manager;
+      _hpCrtc  = CRTC_Manager;
+      _hpZ80   = CPU_Z80;
+      _hpIo    = IO_Manager;
+      _hpTape  = TapeController;
+      _hpAudio = Audio_Output;
+      _hpCfg   = Config_Manager;
+    }
+    const pal   = _hpPal;
+    const dsm   = _hpDsm;
+    const crtc  = _hpCrtc;
+    const z80   = _hpZ80;
+    const io    = _hpIo;
+    const tape  = _hpTape;
+    const audio = _hpAudio;
+    const cfg   = _hpCfg;
+    // Audio is silenced in turbo speeds (>100% or Max) unless the user opted
+    // to keep it in the settings panel. 50% slow motion keeps normal audio.
+    const playAudio = cfg.soundEnabled &&
+      (!(cfg.turboSpeed === 0 || cfg.turboSpeed > 100) || cfg.turboKeepSound);
     const isDma = (Machine_Type >= 4);
     const dma   = isDma ? ASIC_DMA_Controller : null;
 
@@ -228,8 +395,15 @@ const Emulator_Core = {
     if (!isDma) {
       while (t < end) {
         pal.tick();
-        dsm.tick();
-        crtc.updateHsync();
+        // Display_Sync_Manager.tick() inlined: pure arithmetic, called per µs.
+        dsm.phaseAccumulator += 128;
+        if (dsm.phaseAccumulator >= dsm.adjCyclesPerFrame) dsm.phaseAccumulator -= dsm.adjCyclesPerFrame;
+        dsm.frameAccumulator += 256;
+        if (dsm.frameAccumulator >= dsm.adjCyclesPerFrame) {
+          dsm.frameAccumulator -= dsm.adjCyclesPerFrame;
+          dsm.updateLineOffsets();
+        }
+        if (crtc.hsyncActive) crtc.updateHsync();
 
         switch (z80.ioWriteState) {
           case 0: crtc.tick(); break;
@@ -243,10 +417,9 @@ const Emulator_Core = {
 
         if ((t & 7) === 0) {
           tape.tick();
-          // `soundEnabled` is tested here rather than inside the audio driver:
-          // the call happens 125 000 times per emulated second, and an extra
-          // call just to read a flag is pure overhead.
-          if (!cfg.turboMode && cfg.soundEnabled) audio.executeTicks();
+          // `playAudio` is computed once per call: reading flags on each of the
+          // 125 000 calls per emulated second was pure overhead.
+          if (playAudio) audio.executeTicks();
         }
 
         t++;
@@ -255,8 +428,14 @@ const Emulator_Core = {
     } else {
       while (t < end) {
         pal.tick();
-        dsm.tick();
-        crtc.updateHsync();
+        dsm.phaseAccumulator += 128;
+        if (dsm.phaseAccumulator >= dsm.adjCyclesPerFrame) dsm.phaseAccumulator -= dsm.adjCyclesPerFrame;
+        dsm.frameAccumulator += 256;
+        if (dsm.frameAccumulator >= dsm.adjCyclesPerFrame) {
+          dsm.frameAccumulator -= dsm.adjCyclesPerFrame;
+          dsm.updateLineOffsets();
+        }
+        if (crtc.hsyncActive) crtc.updateHsync();
 
         switch (z80.ioWriteState) {
           case 0: crtc.tick(); break;
@@ -270,7 +449,7 @@ const Emulator_Core = {
 
         if ((t & 7) === 0) {
           tape.tick();
-          if (!cfg.turboMode && cfg.soundEnabled) audio.executeTicks();
+          if (playAudio) audio.executeTicks();
         }
 
         dma.tick();
@@ -289,6 +468,7 @@ const Emulator_Core = {
    */
   reset() {
     this.tStates = 0;
+    resetPacing();
     Display_Sync_Manager.reset();
     ROM_Manager.reset();
     Memory_Manager.reset();
@@ -303,6 +483,7 @@ const Emulator_Core = {
     PSG_Sound_AY38910.reset();
     Audio_Output.reset();
     CPC_INPUT.keyboard.init();
+    if (typeof CPC_LIGHTGUN !== "undefined") CPC_LIGHTGUN.reset();
     TapeController.reset();
     Floppy_Controller_FDC.reset();
   },
@@ -330,9 +511,11 @@ const Emulator_Core = {
       b.classList.add("button");
     });
 
-    if (Config_Manager.turboMode) {
+    if (Config_Manager.turboSpeed === 0) {
+      Config_Manager.turboMode = true;
       turboStart();
     } else {
+      Config_Manager.turboMode = false;
       if (!_emulationLoopTimer) {
         _emulationLoopTimer = Config_Manager.limitSpeed
           ? setInterval(this.loopFast, 10)
@@ -350,8 +533,9 @@ const Emulator_Core = {
     }
 
     Video_Hardware.frameCounter = 0;
+    resetPacing();
     startTimer();
-    window.statusElement.innerHTML = Config_Manager.turboMode ? "⚡ TURBO" : "Running";
+    window.statusElement.innerHTML = turboStatusText();
     if (!_fpsUpdateTimer) {
       _fpsUpdateTimer = setInterval(this.updateFps, 1_000);
     }
@@ -378,6 +562,7 @@ const Emulator_Core = {
     turboStop();
     if (_emulationLoopTimer) { clearInterval(_emulationLoopTimer); _emulationLoopTimer = null; }
     if (_fpsUpdateTimer) { clearInterval(_fpsUpdateTimer); _fpsUpdateTimer = null; }
+    resetPacing();
     isPaused = true;
     window.statusElement.innerHTML = "Paused";
 
@@ -438,6 +623,10 @@ const Emulator_Core = {
       // cartridge (see getSystemCartPath()), so it stays a CPC+ even when no
       // game cartridge is mounted.
       case "boot_6128plus": Machine_Type = 4; break;
+      // The GX4000 uses the same ASIC hardware as the 6128 Plus: selecting it
+      // gives that machine with a console label. The mounted CPR cartridge is
+      // preferred below; without one, the system cartridge keeps it bootable.
+      case "boot_gx4000":   Machine_Type = 4; break;
       default:
         if (!isBootMode) Machine_Type = 2;
         break;
@@ -473,19 +662,37 @@ const Emulator_Core = {
     Config_Manager.applyConfiguration();
 
     if (Machine_Type >= 4) {
-      const cprPath = (window.currentCprPath && window.files?.[window.currentCprPath])
+      const gameCprPath = (window.currentCprPath && window.files?.[window.currentCprPath])
         ? window.currentCprPath
-        : (typeof getSystemCartPath === "function"
+        : null;
+      const isGx4000WithoutCart = val === "boot_gx4000" && !gameCprPath;
+
+      if (isGx4000WithoutCart) {
+        // The GX4000 has no BASIC and no built-in system cartridge: without a
+        // game cartridge it must boot from the Plus OS alone (sign-on screen,
+        // waiting for a cartridge), not from CPC_PLUS.CPR which exposes BASIC.
+        ROM_Manager.lowerRom.clear();
+        ROM_Manager.upperRoms.fill(null);
+        ROM_Manager.currentUpperRom = null;
+        if (typeof getRomListForMachine === "function" && typeof _injectRom === "function") {
+          for (const path of getRomListForMachine(val, Config_Manager?.language)) {
+            const data = window.files?.[path];
+            if (data) _injectRom(path, data);
+          }
+        }
+      } else {
+        const cprPath = gameCprPath || (typeof getSystemCartPath === "function"
           ? getSystemCartPath(Config_Manager?.language)
           : "ROM/english/CPC_PLUS.CPR");
 
-      if (window.files?.[cprPath]) {
-        CPR_Parser.parseFile(window.files[cprPath]);
-        ROM_Manager.selectAsicRom(0);
-        // Power-on default: logical ROM 0 maps to cartridge page 1 (BASIC).
-        ROM_Manager.selectRom(0);
-      } else {
-        console.error(`[hardReset] CPC+ - CPR not found: ${cprPath}`);
+        if (window.files?.[cprPath]) {
+          CPR_Parser.parseFile(window.files[cprPath]);
+          ROM_Manager.selectAsicRom(0);
+          // Power-on default: logical ROM 0 maps to cartridge page 1 (BASIC).
+          ROM_Manager.selectRom(0);
+        } else {
+          console.error(`[hardReset] CPC+ - CPR not found: ${cprPath}`);
+        }
       }
     } else {
       // Leaving a CPC+ model leaves the cartridge page 0 as the active lower
@@ -499,6 +706,11 @@ const Emulator_Core = {
       // Snapshots keep the ROMs they were saved with, so only machine boots
       // re-arm the firmware images.
       if (isBootMode && typeof getRomListForMachine === "function" && typeof _injectRom === "function") {
+        // Drop the previous machine's ROMs first: an AMSDOS left over from a
+        // 6128 would otherwise still be present when switching to a 464, and
+        // `RUN"` would keep looking for a disk instead of the cassette.
+        ROM_Manager.lowerRom.clear();
+        ROM_Manager.upperRoms.fill(null);
         for (const path of getRomListForMachine(val, Config_Manager?.language)) {
           const data = window.files?.[path];
           if (data) _injectRom(path, data);
@@ -507,17 +719,9 @@ const Emulator_Core = {
       ROM_Manager.loadROMs();
     }
 
-    const drivea = document.querySelector("#fieldset-drivea");
-    if (drivea) drivea.style.display = '';
-    const driveb = document.querySelector("#fieldset-driveb");
-    if (document.querySelector("#floppy-option")?.checked && driveb) driveb.style.display = '';
-    const tape = document.querySelector("#fieldset-tape");
-    if (document.querySelector("#tape-option")?.checked && tape) tape.style.display = '';
-
-    const isPlusMode =
-      val === "boot_464plus" || val === "boot_6128plus" || Machine_Type >= 4;
-    const cart = document.querySelector("#fieldset-cart");
-    if (cart) cart.style.display = isPlusMode ? '' : 'none';
+    // Drives, tape and cartridge follow the model's built-in hardware, plus
+    // the session-only presence overrides from the settings panel.
+    Config_Manager.applyPeripheralVisibility();
 
     const launch = () => {
       const ecran = document.querySelector("#screen");
@@ -556,16 +760,22 @@ const Emulator_Core = {
   /**
    * Refreshes the FPS counter in the status bar.
    * Computes virtual FPS from Video_Hardware.frameCounter and elapsed wall time.
-   * In turbo mode, also displays the percentage of nominal 50 Hz speed.
+   * In turbo mode, also displays the selected speed label, the measured
+   * percentage of nominal 50 Hz speed and the virtual FPS.
    */
   updateFps() {
     const elapsed    = getElapsedTime();
     const virtualFps = Math.round(1000 * Video_Hardware.frameCounter / elapsed);
     const speedPercent = Math.round((virtualFps / 50) * 100);
 
-    window.statusElement.innerHTML = Config_Manager.turboMode
-      ? `⚡ TURBO: ${speedPercent}% (${virtualFps} v-fps)`
-      : `Running @ ${virtualFps} fps`;
+    const speed = Config_Manager.turboSpeed;
+    if (speed === 100) {
+      window.statusElement.innerHTML = `Running @ ${virtualFps} fps`;
+    } else {
+      const label  = Config_Manager.turboSpeedLabel();
+      const prefix = (speed > 0 && speed < 100) ? `⏪ ${label}` : `⚡ TURBO ${label}`;
+      window.statusElement.innerHTML = `${prefix}: ${speedPercent}% (${virtualFps} v-fps)`;
+    }
 
     Video_Hardware.frameCounter = 0;
     startTimer();

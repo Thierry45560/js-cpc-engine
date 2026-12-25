@@ -32,7 +32,8 @@
  *   5. CPU reads resultLength bytes from the data port → IDLE phase.
  *
  * MSR (Main Status Register) — returned by status():
- *   Bit 7: RQM — FDC ready to transfer data (always 1 here)
+ *   Bit 7: RQM — FDC ready to transfer data; cleared while a seek runs and,
+ *          in read mode, between two MFM bytes (byte rate / rotation)
  *   Bit 6: DIO — direction of transfer (1 = FDC→CPU, 0 = CPU→FDC)
  *   Bit 5: EXM — FDC is in the Execute phase
  *   Bit 4: CB  — FDC command in progress
@@ -155,6 +156,27 @@ const Floppy_Controller_FDC = {
     /** @type {number} Last value placed on the data bus (returned when no phase matches). */
     dataRegister:    0xFF,
 
+    /** @type {number} T-state from which the next byte is available (MFM rate). */
+    nextByteAt:      0,
+    /** @type {boolean} True throughout a seek / recalibrate. */
+    seekBusy:        false,
+    /** @type {number} Track targeted by the current move. */
+    seekTarget:      0,
+    /** @type {number} T-state at the end of the current move. */
+    seekBusyUntil:   0,
+    /** @type {number} Duration of one byte at the 250 kbit/s MFM rate: 32 µs. */
+    BYTE_TICKS:      32,
+    /** @type {number} Head settling after the last step, in ms. */
+    SEEK_SETTLE_MS:  15,
+    /** @type {number} Duration of one disk revolution (300 rpm): 200 ms ≈ 199 680 T. */
+    ROTATION_TICKS:  199680,
+    /** @type {number} Slot of one sector on the track: 200 ms / 9 ≈ 22 187 T. */
+    SECTOR_SLOT_TICKS: 22187,
+    /** @type {number} Delay between two sectors: slot minus the 512 bytes already transferred. */
+    SECTOR_GAP_TICKS: 5803,
+    /** @type {number} Rotation delay to add to the next byte (0 outside a sector change). */
+    gapTicks:        0,
+
     /**
      * Refreshes the FDC debugger UI panel with the current phase, command name,
      * motor state, and drive track positions.
@@ -187,6 +209,14 @@ const Floppy_Controller_FDC = {
      * Extinguishes activity LEDs and parks both drives at track 0.
      */
     reset() {
+        this.nextByteAt    = 0;
+        this.writeStartTicks = 0;
+        this.seekBusy      = false;
+        this.seekTarget    = 0;
+        this.seekBusyUntil = 0;
+
+        this.gapTicks     = 0;
+
         this.st0 = this.st1 = this.st2 = 0;
         this.selectedHead = this.selectedDrive = 0;
         this.nonDmaMode   = this.headLoadTime = this.headUnloadTime = this.stepRate = 0;
@@ -215,15 +245,15 @@ const Floppy_Controller_FDC = {
     /**
      * Handles Z80 IN instructions targeting the FDC port range.
      * Address bits decode as:
-     *   0x100 → Main Status Register
-     *   0x101 → Data Register (read)
+     *   0xF900 (0xFB7E) → Main Status Register
+     *   0xF901 (0xFB7F) → Data Register (read)
      * @param {number} port - 16-bit I/O port address.
      * @returns {number|null} Byte read, or null if address is not decoded.
      */
     readPort(port) {
-        switch (port & 0x581) {
-            case 0x100: return this.status();
-            case 0x101: return this.read();
+        switch (port & 0xFD81) {
+            case 0xF900: return this.status();
+            case 0xF901: return this.read();
         }
         return null;
     },
@@ -231,18 +261,18 @@ const Floppy_Controller_FDC = {
     /**
      * Handles Z80 OUT instructions targeting the FDC port range.
      * Address bits decode as:
-     *   0x000/0x001 → Motor control register
-     *   0x101       → Data Register (write)
+     *   0xF800/0xF801 (0xFA7E/0xFA7F) → Motor control register
+     *   0xF901        (0xFB7F)        → Data Register (write)
      * @param {number} port  - 16-bit I/O port address.
      * @param {number} value - 8-bit value to write.
      */
     writePort(port, value) {
-        switch (port & 0x581) {
-            case 0x000:
-            case 0x001:
+        switch (port & 0xFD81) {
+            case 0xF800:
+            case 0xF801:
                 this.writeMotorControl(value);
                 break;
-            case 0x101:
+            case 0xF901:
                 this.write(value);
                 break;
         }
@@ -255,10 +285,14 @@ const Floppy_Controller_FDC = {
      * @returns {number} The current value on the FDC data bus.
      */
     read() {
+        this._syncTiming();
         switch (this.fdcPhase) {
             case this.PHASE_EXECUTE:
                 if (this.fdcCurrentCommand.dataDirection === this.DIR_READ) {
                     this.dataRegister = this.fdcCurrentCommand.exec();
+                    // MFM rate + optional inter-sector gap (rotation wait).
+                    this.nextByteAt   = this._now() + this.BYTE_TICKS + this.gapTicks;
+                    this.gapTicks     = 0;
                 }
                 break;
 
@@ -298,6 +332,13 @@ const Floppy_Controller_FDC = {
             case this.PHASE_EXECUTE:
                 if (this.fdcCurrentCommand.dataDirection === this.DIR_WRITE) {
                     this.fdcCurrentCommand.exec(value);
+                } else if (this.fdcCurrentCommand.dataDirection === this.DIR_READ) {
+                    // Writing to the data port during READ DATA/READ TRACK
+                    // still consumes the FDC side of the stream (case tested by
+                    // Fdctest read_data_c) and restarts the MFM rate.
+                    this.fdcCurrentCommand.exec();
+                    this.nextByteAt = this._now() + this.BYTE_TICKS + this.gapTicks;
+                    this.gapTicks = 0;
                 }
                 break;
         }
@@ -321,6 +362,16 @@ const Floppy_Controller_FDC = {
                     ? this.PHASE_RESULT
                     : this.PHASE_EXECUTE
             );
+            // The targeted sector arrives under the head at most after one
+            // revolution: the first byte is only available at the next slot.
+            if (this.fdcCurrentCommand.dataDirection === this.DIR_READ) {
+                this.nextByteAt = this._now() + this._rotationWaitTicks();
+            }
+            if (this.fdcCurrentCommand.dataDirection === this.DIR_WRITE &&
+                (this.fdcCurrentCommand === this.cmdWriteData ||
+                 this.fdcCurrentCommand === this.cmdWriteDeletedData)) {
+                this.writeStartTicks = this._now();
+            }
         }
     },
 
@@ -331,6 +382,29 @@ const Floppy_Controller_FDC = {
      * @returns {number} MSR value.
      */
     status() {
+        this._syncTiming();
+
+        // Seek / recalibrate in progress: the µPD765 is busy, the RQM bit is 0
+        // (no exchange possible) and CB stays set. Loaders that poll the MSR
+        // therefore wait for the head move to actually finish.
+        if (this.seekBusy) return 0x10 | ((this.selectedDrive & 3) === 0 ? 0x01 : 0x02);
+
+        // Stopping the motor during an execution phase interrupts the
+        // transfer and moves the µPD765 to the result phase (Fdctest
+        // test_write_rc relies on this behaviour).
+        if (this.fdcPhase === this.PHASE_EXECUTE && !this.motorOn) {
+            this.endCommand(this.st1, this.st2);
+        }
+        // WRITE DATA with no byte supplied during a full revolution:
+        // overrun and switch to the result phase so the MSR does not block.
+        if (this.fdcPhase === this.PHASE_EXECUTE &&
+            (this.fdcCurrentCommand === this.cmdWriteData ||
+             this.fdcCurrentCommand === this.cmdWriteDeletedData) &&
+            this._now() - this.writeStartTicks > this.SECTOR_SLOT_TICKS) {
+            this.st1 |= 0x10;
+            this.endCommand(this.st1, this.st2);
+        }
+
         let msr = 0x80;
         switch (this.fdcPhase) {
             case this.PHASE_COMMAND:
@@ -338,13 +412,86 @@ const Floppy_Controller_FDC = {
                 break;
             case this.PHASE_EXECUTE:
                 msr |= 0x30;
-                if (this.fdcCurrentCommand.dataDirection === this.DIR_READ) msr |= 0x40;
+                if (this.fdcCurrentCommand.dataDirection === this.DIR_READ) {
+                    msr |= 0x40;
+                    // MFM rate: one byte every 32 µs. Between two bytes RQM
+                    // drops, which sets the real speed of a transfer.
+                    if (this._now() < this.nextByteAt) msr &= ~0x80;
+                }
                 break;
             case this.PHASE_RESULT:
                 msr |= 0x50;
                 break;
         }
         return msr;
+    },
+
+    /**
+     * Emulated clock, in T-states (1 T ≈ 1 µs on CPC).
+     * @returns {number}
+     */
+    _now() {
+        return (typeof Emulator_Core !== 'undefined' && Emulator_Core.tStates)
+            ? Emulator_Core.tStates
+            : 0;
+    },
+
+    /**
+     * Wait, in T-states, before the requested sector passes under the head.
+     * The disk spins continuously: the current angular position is the clock
+     * remainder modulo one sector slot.
+     * @returns {number} 0 to SECTOR_SLOT_TICKS - 1.
+     */
+    _rotationWaitTicks() {
+        return this.SECTOR_SLOT_TICKS - (this._now() % this.SECTOR_SLOT_TICKS);
+    },
+
+    /**
+     * Schedules a head move with its real hardware cost:
+     * one step per track at the SRT pace, then head load (HLT) and
+     * settling. The track is updated immediately (compatibility with
+     * loaders that do not wait for the interrupt), but the FDC stays busy
+     * until the deadline: MSR without RQM and SENSE INTERRUPT STATUS delayed.
+     * @param {number} target - Target track.
+     */
+    _startSeek(target) {
+        const drive  = this.activeDrive;
+        const steps  = Math.abs(target - drive.trackId);
+        const stepMs = Math.max(1, this.stepRate);
+        const headMs = (this.headLoadTime + 1) * 2;
+        const ms     = steps * stepMs + headMs + this.SEEK_SETTLE_MS;
+
+        drive.trackId          = target;
+        drive.currentSectorIdx = 0;
+        this.seekTarget        = target;
+        this.seekBusy          = true;
+        this.seekBusyUntil     = this._now() + Math.round(ms * 1000);
+        this.driveState        = this.FDC_SEEKING;
+    },
+
+    /**
+     * Closes the current move once its delay has elapsed.
+     */
+    _syncTiming() {
+        if (this.seekBusy && this._now() >= this.seekBusyUntil) this.seekBusy = false;
+    },
+
+    /**
+     * Fills the two SENSE INTERRUPT STATUS result bytes
+     * (ST0 according to drive state + PCN = current track).
+     */
+    _fillSenseInterrupt() {
+        this.st0 = (this.selectedHead << 2) | this.selectedDrive;
+        switch (this.driveState) {
+            case this.FDC_SEEKING:     this.st0 |= 0x20; break;
+            case this.FDC_RECALIBRATE: this.st0 |= 0x70; break;
+            case this.FDC_ERROR:       this.st0 |= 0x68; break; // abnormal + seek end + not ready
+            default:                   this.st0  = 0x80;  break;
+        }
+        this.driveState = this.FDC_IDLE;
+        this.resBuffer[this.RES_IDX_ST0] = this.st0;
+        this.resBuffer[this.RES_IDX_PCN] = this.activeDrive.trackId;
+        this.fdcBufferIndex = 0;
     },
 
     /**
@@ -370,17 +517,32 @@ const Floppy_Controller_FDC = {
     findSector() {
         const sectors    = this.currentTrackData.sectors;
         const numSectors = sectors.length;
-        const startIdx   = this.activeDrive.currentSectorIdx;
+        if (numSectors === 0) return false;
+
+        // `isDeletedData` is a boolean (startFdcCommand) or 0 (reset):
+        // a strict comparison to 0 would classify `false` as "deleted".
+        const wantDeleted = !!this.isDeletedData;
+        const startIdx    = this.activeDrive.currentSectorIdx;
 
         do {
             const sector = sectors[this.activeDrive.currentSectorIdx];
             this.activeDrive.currentSectorIdx =
                 (this.activeDrive.currentSectorIdx + 1) % numSectors;
 
+            // Sector address type: bit 6 of ST2 marks a
+            // "deleted data" address. With SK=1 the controller skips sectors of
+            // the opposite type and continues searching; with SK=0 it reads the
+            // found sector and raises CM in ST2 (see below), as the
+            // µPD765 does.
+            if (((sector.st2 & 0x40) !== 0) !== wantDeleted && this.fdc_sk) continue;
+
+            // Cylinder C is part of the identification, just like
+            // H, R and N: a sector from another cylinder must not answer.
             if (
-                sector.sideId === this.cmdBuffer[this.CMD_IDX_H] &&
-                sector.id     === this.cmdBuffer[this.CMD_IDX_R] &&
-                sector.size   === this.cmdBuffer[this.CMD_IDX_N]
+                sector.trackId === this.cmdBuffer[this.CMD_IDX_C] &&
+                sector.sideId  === this.cmdBuffer[this.CMD_IDX_H] &&
+                sector.id      === this.cmdBuffer[this.CMD_IDX_R] &&
+                sector.size    === this.cmdBuffer[this.CMD_IDX_N]
             ) {
                 if (sector.data.length > 1 && Config_Manager.debugMode) {
                     console.log(`[FDC] Weak sector - weakIdx = ${sector.readOffset}`);
@@ -388,6 +550,9 @@ const Floppy_Controller_FDC = {
                 sector.readOffset = (sector.readOffset + 1) % sector.data.length;
                 this.st1 = sector.st1 & 0xA5;
                 this.st2 = sector.st2 & 0x61;
+                // CM (Control Mark) is raised only if the type of the read
+                // address does not match the requested one: READ DATA on a
+                // deleted sector, or READ DELETED DATA on a normal sector.
                 if (this.isDeletedData) this.st2 ^= 0x40;
                 return sector;
             }
@@ -402,15 +567,33 @@ const Floppy_Controller_FDC = {
      * initialising bytesToRead and fdcBufferIndex.
      * If the sector is not found, sets ST1 bit 2 (No Data) and calls endCommand().
      */
-    setupReadWrite() {
+    setupReadWrite(advance = false) {
         this.currentSectorData = this.findSector();
         if (!this.currentSectorData) {
             this.st1 |= 0x04;
             this.endCommand(this.st1, this.st2);
             return;
         }
-        this.bytesToRead = this.currentSectorData.data[0].length;
+        // The READ/WRITE DATA transfer size is set by N (or DTL if
+        // N=0) in the command, not by the length actually stored: a
+        // sector formatted with an inconsistent ID field produces a Data Error.
+        const cmdN = this.cmdBuffer[this.CMD_IDX_N];
+        let requested;
+        if (cmdN === 0) {
+            const dtl = this.cmdBuffer[this.CMD_IDX_DTL];
+            requested = dtl === 0 ? 128 : Math.min(dtl, 128);
+        }
+        else if (cmdN <= 7) requested = 128 << cmdN;
+        else requested = 0x8000;
+        this.bytesToRead = requested;
+        if (this.currentSectorData.data[0].length !== requested) {
+            this.st1 |= 0x20;
+            this.st2 |= 0x20;
+        }
         this.fdcBufferIndex = 0;
+        // Next sector of a multi-sector transfer: let the disk spin until
+        // the start of the sector (gap after the data).
+        if (advance) this.gapTicks = this.SECTOR_GAP_TICKS;
     },
 
     /**
@@ -426,18 +609,92 @@ const Floppy_Controller_FDC = {
         this.activeDrive = (this.selectedDrive & 1) === 0 ? Floppy_Drive_A : Floppy_Drive_B;
 
         const drive = this.activeDrive;
+        // Disk presence and motor condition the drive, not the requested
+        // side: a head-1 recalibrate remains valid on a single-sided disk
+        // (only data reads/writes require the side).
         const diskReady =
             drive.diskImage !== null &&
-            drive.ready &&
-            (drive.diskImage.numSides === 1 && this.selectedHead === 0 ||
-             drive.diskImage.numSides > 1);
+            drive.ready;
 
         if (!diskReady) return false;
 
-        this.currentTrackData =
-            drive.diskImage.trackData[drive.trackId][this.selectedHead];
+        // Unformatted / missing tracks (sparse images, unreadable header):
+        // the controller must answer "no data" instead of crashing.
+        const tracks = drive.diskImage.trackData;
+        const track  = tracks ? tracks[drive.trackId] : null;
+        const side   = track ? track[this.selectedHead] : null;
+        if (!side) {
+            this.currentTrackData = null;
+            return false;
+        }
+
+        this.currentTrackData = side;
 
         return this.motorOn;
+    },
+
+    /**
+     * Common implementation of the SCAN commands (0x11/0x19/0x1D).
+     * mode 0 = equal, 1 = disk <= CPU, 2 = disk >= CPU.
+     */
+    _execScan(value, mode) {
+        const fdc = this;
+        if (fdc.fdcPhase === fdc.PHASE_COMMAND) {
+            if (!fdc.checkDrive()) {
+                fdc.st0 = (fdc.st0 & 0x07) | 0x48;
+                fdc.endCommand(0x00, 0x00);
+                return;
+            }
+            fdc.st1 = 0;
+            fdc.st2 = 0;
+            const sector = fdc.findSector();
+            if (!sector) {
+                fdc.st1 |= 0x04;
+                fdc.endCommand(fdc.st1, fdc.st2);
+                return;
+            }
+            fdc.currentSectorData = sector;
+            fdc.bytesToRead = sector.data[0].length;
+            fdc.fdcBufferIndex = 0;
+            fdc._scanMode = mode;
+            fdc._scanMatched = true;
+            return;
+        }
+        if (fdc.fdcPhase === fdc.PHASE_EXECUTE) {
+            if (!fdc.currentSectorData) return;
+            const diskByte = fdc.currentSectorData.data[0][fdc.fdcBufferIndex];
+            const cpuByte = value & 0xFF;
+            if (mode === 0) {
+                if (diskByte !== cpuByte) fdc._scanMatched = false;
+            } else if (mode === 1) {
+                if (diskByte > cpuByte) fdc._scanMatched = false;
+            } else {
+                if (diskByte < cpuByte) fdc._scanMatched = false;
+            }
+            fdc.fdcBufferIndex++;
+            if (fdc.fdcBufferIndex === fdc.bytesToRead) {
+                if (fdc._scanMatched) fdc.st2 |= 0x08;
+                else fdc.st2 |= 0x04;
+                // C/H/R/N of the compared sector
+                fdc.cmdBuffer[fdc.CMD_IDX_C] = fdc.currentSectorData.trackId;
+                fdc.cmdBuffer[fdc.CMD_IDX_H] = fdc.currentSectorData.sideId;
+                fdc.cmdBuffer[fdc.CMD_IDX_R] = fdc.currentSectorData.id;
+                fdc.cmdBuffer[fdc.CMD_IDX_N] = fdc.currentSectorData.size;
+                fdc.endCommand(fdc.st1, fdc.st2);
+            }
+        }
+    },
+
+    /**
+     * Fills the C/H/R/N fields specific to READ TRACK, then moves to RESULT.
+     */
+    _finishReadTrackResult(st1, st2) {
+        const fdc = this;
+        fdc.endCommand(st1, st2);
+        fdc.resBuffer[fdc.RES_IDX_C] = fdc.cmdBuffer[fdc.CMD_IDX_C];
+        fdc.resBuffer[fdc.RES_IDX_H] = fdc.fdc_mt ? 1 : fdc.cmdBuffer[fdc.CMD_IDX_H];
+        fdc.resBuffer[fdc.RES_IDX_R] = fdc.cmdBuffer[fdc.CMD_IDX_EOT];
+        fdc.resBuffer[fdc.RES_IDX_N] = fdc.cmdBuffer[fdc.CMD_IDX_N];
     },
 
     /**
@@ -448,7 +705,9 @@ const Floppy_Controller_FDC = {
      * @param {number} st2 - Final ST2 value.
      */
     endCommand(st1, st2) {
-        if (st1 !== 0 || st2 !== 0) this.st0 |= 0x40;
+        // SE (ST2 bit 3) is a normal result: it does not trigger
+        // abnormal termination (ST0 bit 6).
+        if (st1 !== 0 || (st2 & ~0x08) !== 0) this.st0 |= 0x40;
 
         this.resBuffer[this.RES_IDX_ST0] = this.st0;
         this.resBuffer[this.RES_IDX_ST1] = st1;
@@ -509,6 +768,11 @@ const Floppy_Controller_FDC = {
      */
     startFdcCommand(opByte) {
         const opcode = opByte & 0x1F;
+
+        // Each new command starts with clean status registers:
+        // no ST1/ST2 must survive from the previous command.
+        this.st1 = 0;
+        this.st2 = 0;
 
         const commandMap = {
             0x02: this.cmdReadTrack,
@@ -577,18 +841,18 @@ const Floppy_Controller_FDC = {
                     break;
 
                 case fdc.PHASE_EXECUTE: {
-                    const byte = fdc.currentSectorData.data[fdc.currentSectorData.readOffset][fdc.fdcBufferIndex];
+                    const sectorData = fdc.currentSectorData.data[fdc.currentSectorData.readOffset];
+                    const byte = fdc.fdcBufferIndex < sectorData.length ? sectorData[fdc.fdcBufferIndex] : 0xFF;
                     fdc.fdcBufferIndex++;
-                    fdc.activeDrive.isDirty = true;
                     if (fdc.fdcBufferIndex === fdc.bytesToRead) {
-                        if (fdc.cmdBuffer[fdc.CMD_IDX_R] === fdc.cmdBuffer[fdc.CMD_IDX_EOT] && fdc.st1 === 0) {
+                        if (fdc.cmdBuffer[fdc.CMD_IDX_R] === fdc.cmdBuffer[fdc.CMD_IDX_EOT] && fdc.st1 === 0 && fdc.st2 === 0) {
                             fdc.st1 = 0x80;
                         }
                         if (fdc.st1 !== 0 || fdc.st2 !== 0) {
                             fdc.endCommand(fdc.st1, fdc.st2);
                         } else {
                             fdc.cmdBuffer[fdc.CMD_IDX_R] = (fdc.cmdBuffer[fdc.CMD_IDX_R] + 1) & 0xFF;
-                            fdc.setupReadWrite();
+                            fdc.setupReadWrite(true);
                         }
                     }
                     return byte;
@@ -639,14 +903,26 @@ const Floppy_Controller_FDC = {
                 case fdc.PHASE_EXECUTE:
                     fdc.currentSectorData.data[fdc.currentSectorData.readOffset][fdc.fdcBufferIndex] = value;
                     fdc.fdcBufferIndex++;
+                    // Only a write dirties the disk. A read must not raise
+                    // the flag: otherwise every demo or game opened a
+                    // save request on eject, for a disk that was still intact.
+                    fdc.activeDrive.isDirty = true;
                     if (fdc.fdcBufferIndex === fdc.bytesToRead) {
-                        if (fdc.cmdBuffer[fdc.CMD_IDX_R] === fdc.cmdBuffer[fdc.CMD_IDX_EOT] && fdc.st1 === 0) {
+                        // WRITE DELETED DATA sets the "deleted" marker on the
+                        // written sector; WRITE DATA clears that marker.
+                        if (fdc.currentSectorData) {
+                            if (fdc.isDeletedData) fdc.currentSectorData.st2 |= 0x40;
+                            else fdc.currentSectorData.st2 &= ~0x40;
+                        }
+                        if (fdc.cmdBuffer[fdc.CMD_IDX_R] === fdc.cmdBuffer[fdc.CMD_IDX_EOT] && fdc.st1 === 0 && fdc.st2 === 0) {
                             fdc.st1 = 0x80;
                         }
                         if (fdc.st1 !== 0 || fdc.st2 !== 0) {
                             fdc.endCommand(fdc.st1, fdc.st2);
                         } else {
                             fdc.cmdBuffer[fdc.CMD_IDX_R] = (fdc.cmdBuffer[fdc.CMD_IDX_R] + 1) & 0xFF;
+                            // Writes are not paced by the MSR: no rotation gap
+                            // to remember (gapTicks only applies to reads).
                             fdc.setupReadWrite();
                         }
                     }
@@ -668,19 +944,113 @@ const Floppy_Controller_FDC = {
     },
 
     /**
-     * READ TRACK (opcode 0x02) — reads all sectors of a track in physical order.
-     * Not yet implemented; throws an error if called.
+     * READ TRACK (opcode 0x02) — reads the data fields of the current track.
+     * The stream is built sector by sector up to EOT (0 = 32 sectors),
+     * with a sector size set by N (DTL if N=0) and doubled in MT.
      */
     cmdReadTrack: {
         getOpName:    () => "read_track (0x02)",
         cmdLength:     8,
         resultLength:  7,
-        dataDirection: 0,
+        dataDirection: 1, // DIR_READ
+
 
         exec() {
-            throwError("Error - exec_cmd_read_track() - Not implemented yet");
-            Floppy_Controller_FDC.checkDrive();
-            Floppy_Controller_FDC.endCommand(0, 0);
+            const fdc = Floppy_Controller_FDC;
+            if (fdc.fdcPhase === fdc.PHASE_COMMAND) {
+                if (!fdc.checkDrive()) {
+                    fdc.st0 = (fdc.st0 & 0x07) | 0x48;
+                    fdc.st1 = 0;
+                    fdc.st2 = 0;
+                    fdc._finishReadTrackResult(0, 0);
+                    return;
+                }
+                const track = fdc.currentTrackData;
+                if (!track || !track.sectors || track.sectors.length === 0) {
+                    fdc.st1 = 0x04;
+                    fdc.st2 = 0;
+                    fdc._finishReadTrackResult(fdc.st1, fdc.st2);
+                    return;
+                }
+                const cmdC = fdc.cmdBuffer[fdc.CMD_IDX_C];
+                const cmdH = fdc.cmdBuffer[fdc.CMD_IDX_H];
+                const cmdR = fdc.cmdBuffer[fdc.CMD_IDX_R];
+                const cmdN = fdc.cmdBuffer[fdc.CMD_IDX_N];
+                const eot  = fdc.cmdBuffer[fdc.CMD_IDX_EOT];
+                const dtl  = fdc.cmdBuffer[fdc.CMD_IDX_DTL];
+
+                let sectorSize;
+                if (cmdN === 0) sectorSize = dtl === 0 ? 128 : Math.min(dtl, 128);
+                else if (cmdN <= 7) sectorSize = 128 << cmdN;
+                else sectorSize = 0x8000; // invalid size: 32 KB safeguard
+
+                let sectorCount = eot === 0 ? 32 : eot;
+                if (fdc.fdc_mt) {
+                    sectorCount *= 2;
+                    fdc.st0 ^= 0x04;
+                }
+
+                const sectors = track.sectors;
+                const chunks = [];
+                let mismatch = false;
+                let dataError = false;
+                let deleted = false;
+                for (let i = 0; i < sectorCount; i++) {
+                    const sec = sectors[i % sectors.length];
+                    if (fdc.fdc_sk && (sec.st2 & 0x40)) {
+                        // A deleted sector encountered raises CM even if skipped.
+                        deleted = true;
+                        continue;
+                    }
+                    if (i === 0) {
+                        const actualN = sec.size & 7;
+                        const reqN = cmdN & 7;
+                        if (sec.trackId !== cmdC || sec.sideId !== cmdH ||
+                            sec.id !== cmdR || actualN !== reqN || eot === 0) {
+                            mismatch = true;
+                        }
+                    }
+                    const src = sec.data && sec.data[0] ? sec.data[0] : new Uint8Array(0);
+                    const actualLen = src.length;
+                    if (actualLen !== sectorSize) {
+                        dataError = true;
+                        mismatch = true;
+                    }
+                    if (sec.st2 & 0x40) deleted = true;
+                    const chunk = new Uint8Array(sectorSize);
+                    if (actualLen > 0) {
+                        const copyLen = Math.min(actualLen, sectorSize);
+                        chunk.set(src.subarray(0, copyLen), 0);
+                        if (copyLen < sectorSize) chunk.fill(0xFF, copyLen);
+                    } else {
+                        chunk.fill(0xFF);
+                    }
+                    chunks.push(chunk);
+                }
+
+                let total = 0;
+                for (const c of chunks) total += c.length;
+                fdc.readTrackBuffer = new Uint8Array(total);
+                let off = 0;
+                for (const c of chunks) { fdc.readTrackBuffer.set(c, off); off += c.length; }
+                fdc.readTrackIndex = 0;
+                fdc.readTrackSt1 = 0x80 | (mismatch ? 0x04 : 0) | (dataError ? 0x20 : 0);
+                fdc.readTrackSt2 = (deleted ? 0x40 : 0) | (dataError ? 0x20 : 0);
+                return;
+            }
+
+            if (fdc.fdcPhase === fdc.PHASE_EXECUTE) {
+                if (!fdc.readTrackBuffer || fdc.readTrackIndex >= fdc.readTrackBuffer.length) {
+                    fdc._finishReadTrackResult(fdc.readTrackSt1, fdc.readTrackSt2);
+                    return 0xFF;
+                }
+                const byte = fdc.readTrackBuffer[fdc.readTrackIndex++];
+                if (fdc.readTrackIndex >= fdc.readTrackBuffer.length) {
+                    fdc._finishReadTrackResult(fdc.readTrackSt1, fdc.readTrackSt2);
+                }
+                return byte;
+            }
+            return 0xFF;
         },
     },
 
@@ -721,9 +1091,10 @@ const Floppy_Controller_FDC = {
     },
 
     /**
-     * FORMAT TRACK (opcode 0x0D) — writes format headers to all sectors of a track.
-     * Returns ST1 bit 1 (Write Protected) if the drive is write-protected.
-     * Full formatting is not implemented.
+     * FORMAT TRACK (opcode 0x0D) — really formats the track in memory.
+     * Receives SC groups of 4 bytes (C,H,R,N) through the data port, then
+     * replaces the current track (selected side) with these sectors filled with
+     * the filler. No host file is modified; only the DSK in RAM is dirtied.
      */
     cmdFormatTrack: {
         getOpName:    () => "format_track (0x0d)",
@@ -731,43 +1102,109 @@ const Floppy_Controller_FDC = {
         resultLength:  7,
         dataDirection: 0,
 
-        exec() {
-            Floppy_Controller_FDC.checkDrive();
-            if (!Floppy_Controller_FDC.activeDrive.MediaIn) {
-                throwError("Error - exec_cmd_format_track() - Not implemented yet");
+        exec(value) {
+            const fdc = Floppy_Controller_FDC;
+            if (fdc.fdcPhase === fdc.PHASE_COMMAND) {
+                if (!fdc.checkDrive()) {
+                    fdc.st0 = (fdc.st0 & 0x07) | 0x48;
+                    fdc.endCommand(0x00, 0x00);
+                    return;
+                }
+                if (fdc.activeDrive.writeProtected) {
+                    fdc.endCommand(0x02, 0x00);
+                    return;
+                }
+                const numSectors = fdc.cmdBuffer[2] & 0xFF;
+                if (numSectors === 0) {
+                    fdc.endCommand(0x00, 0x00);
+                    return;
+                }
+                fdc.formatBuffer = new Uint8Array(numSectors * 4);
+                fdc.formatBytesExpected = numSectors * 4;
+                return;
             }
-            Floppy_Controller_FDC.endCommand(0x02, 0x00);
+
+            if (fdc.fdcPhase === fdc.PHASE_EXECUTE) {
+                if (!fdc.formatBuffer) return;
+                fdc.formatBuffer[fdc.fdcBufferIndex++] = value;
+                if (fdc.fdcBufferIndex < fdc.formatBytesExpected) return;
+
+                const drive = fdc.activeDrive;
+                const trackNo = drive.trackId;
+                const head = fdc.selectedHead;
+                const disk = drive.diskImage;
+                if (!disk) { fdc.endCommand(0x00, 0x00); return; }
+                const numSectors = fdc.formatBytesExpected / 4;
+                // After formatting, the C/H/R/N fields of the result come from
+                // the last sector ID received (FORMAT tests do not check
+                // those fields, but real emulators expose the last ID).
+                const filler = fdc.cmdBuffer[4];
+                const fmtN = fdc.cmdBuffer[1];
+                const fmtDataLen = fmtN <= 7 ? (128 << fmtN) : 0x8000;
+                const sectors = [];
+                for (let i = 0; i < numSectors; i++) {
+                    const C = fdc.formatBuffer[i * 4];
+                    const H = fdc.formatBuffer[i * 4 + 1];
+                    const R = fdc.formatBuffer[i * 4 + 2];
+                    const N = fdc.formatBuffer[i * 4 + 3];
+                    const data = new Uint8Array(fmtDataLen);
+                    data.fill(filler);
+                    sectors.push({
+                        readOffset: 0, trackId: C, sideId: H, id: R,
+                        size: N, st1: 0, st2: 0, data: [data]
+                    });
+                }
+                if (!disk.trackData[trackNo]) disk.trackData[trackNo] = [];
+                const track = {
+                    trackNumber: trackNo,
+                    sideNumber: head,
+                    sectorSize: fdc.cmdBuffer[1] & 7,
+                    numSectors,
+                    gap3Length: fdc.cmdBuffer[3],
+                    filler,
+                    sectors
+                };
+                disk.trackData[trackNo][head] = track;
+                fdc.currentTrackData = track;
+                drive.isDirty = true;
+                const last = sectors[sectors.length - 1];
+                if (last) {
+                    fdc.cmdBuffer[fdc.CMD_IDX_C] = last.trackId;
+                    fdc.cmdBuffer[fdc.CMD_IDX_H] = last.sideId;
+                    fdc.cmdBuffer[fdc.CMD_IDX_R] = last.id;
+                    fdc.cmdBuffer[fdc.CMD_IDX_N] = last.size;
+                }
+                fdc.formatBuffer = null;
+                fdc.endCommand(0x00, 0x00);
+            }
         },
     },
 
     /**
-     * SCAN EQUAL (opcode 0x11) — compares sectors against CPU-supplied data.
-     * Not implemented; throws an error.
+     * SCAN EQUAL (opcode 0x11) — compares each disk byte with the CPU stream.
      */
     cmdScanEqual: {
         getOpName: () => "scan_eq (0x11)",
         cmdLength: 8, resultLength: 7, dataDirection: 0,
-        exec() { throwError("Error - exec_cmd_scan_eq() - Not implemented yet"); Floppy_Controller_FDC.checkDrive(); Floppy_Controller_FDC.endCommand(0, 0); },
+        exec(value) { Floppy_Controller_FDC._execScan(value, 0); },
     },
 
     /**
-     * SCAN LOW OR EQUAL (opcode 0x19) — compares sectors; matches if disk ≤ CPU data.
-     * Not implemented; throws an error.
+     * SCAN LOW OR EQUAL (opcode 0x19) — disk ≤ CPU data.
      */
     cmdScanLowOrEqual: {
         getOpName: () => "scan_low_or_eq (0x19)",
         cmdLength: 8, resultLength: 7, dataDirection: 0,
-        exec() { throwError("Error - exec_cmd_scan_low_or_eq() - Not implemented yet"); Floppy_Controller_FDC.checkDrive(); Floppy_Controller_FDC.endCommand(0, 0); },
+        exec(value) { Floppy_Controller_FDC._execScan(value, 1); },
     },
 
     /**
-     * SCAN HIGH OR EQUAL (opcode 0x1D) — compares sectors; matches if disk ≥ CPU data.
-     * Not implemented; throws an error.
+     * SCAN HIGH OR EQUAL (opcode 0x1D) — disk ≥ CPU data.
      */
     cmdScanHighOrEqual: {
         getOpName: () => "scan_high_or_eq (0x1d)",
         cmdLength: 8, resultLength: 7, dataDirection: 0,
-        exec() { throwError("Error - exec_cmd_scan_high_or_eq() - Not implemented yet"); Floppy_Controller_FDC.checkDrive(); Floppy_Controller_FDC.endCommand(0, 0); },
+        exec(value) { Floppy_Controller_FDC._execScan(value, 2); },
     },
 
     /**
@@ -781,9 +1218,10 @@ const Floppy_Controller_FDC = {
         exec() {
             const fdc = Floppy_Controller_FDC;
             if (fdc.checkDrive()) {
-                fdc.activeDrive.trackId = Math.max(fdc.activeDrive.trackId - 77, 0);
-                fdc.activeDrive.currentSectorIdx = 0;
-                fdc.driveState = fdc.activeDrive.trackId > 0 ? fdc.FDC_RECALIBRATE : fdc.FDC_SEEKING;
+                // Back to track 0: real move cost from the current position.
+                // ST0 stays "seek end" (0x20): bit 6 of FDC_RECALIBRATE is taken
+                // as an equipment error by AMSDOS, which aborts the load.
+                fdc._startSeek(0);
             } else {
                 fdc.driveState = fdc.FDC_ERROR;
             }
@@ -800,16 +1238,11 @@ const Floppy_Controller_FDC = {
         cmdLength: 0, resultLength: 2, dataDirection: 0,
         exec() {
             const fdc = Floppy_Controller_FDC;
-            fdc.st0 = (fdc.selectedHead << 2) | fdc.selectedDrive;
-            switch (fdc.driveState) {
-                case fdc.FDC_SEEKING:     fdc.st0 |= 0x20; break;
-                case fdc.FDC_RECALIBRATE: fdc.st0 |= 0x70; break;
-                case fdc.FDC_ERROR:       fdc.st0 |= 0x48; break;
-                default:                  fdc.st0  = 0x80;  break;
-            }
-            fdc.driveState = fdc.FDC_IDLE;
-            fdc.resBuffer[fdc.RES_IDX_ST0] = fdc.st0;
-            fdc.resBuffer[fdc.RES_IDX_PCN] = fdc.activeDrive.trackId;
+            // The result is always filled right away: drivers that read
+            // without polling the MSR stay in sync. The MSR carries the move
+            // time (RQM at 0 during the seek).
+            fdc._syncTiming();
+            fdc._fillSenseInterrupt();
         },
     },
 
@@ -844,12 +1277,14 @@ const Floppy_Controller_FDC = {
             let   st3   = fdc.st0;
 
             if (drive.ready) {
+                // ST3 : bit 7 = write protect, bit 5 = ready,
+                // bit 4 = track 0, bit 3 = two sides, bit 2 = selected head.
                 st3 |= (drive.writeProtected << 7) | (ready << 5);
                 if (drive.diskImage !== null) {
                     st3 |=
-                        (drive.MediaIn << 6) |
                         ((drive.trackId === 0 ? 1 : 0) << 4) |
-                        ((drive.diskImage.numSides > 1 ? 1 : 0) << 3);
+                        ((drive.diskImage.numSides > 1 ? 1 : 0) << 3) |
+                        (fdc.selectedHead << 2);
                 }
             }
             fdc.resBuffer[fdc.RES_IDX_ST3] = st3;
@@ -867,12 +1302,10 @@ const Floppy_Controller_FDC = {
         exec() {
             const fdc = Floppy_Controller_FDC;
             if (fdc.checkDrive()) {
-                fdc.activeDrive.trackId = Math.min(
+                fdc._startSeek(Math.min(
                     fdc.cmdBuffer[fdc.CMD_IDX_NCN],
                     fdc.activeDrive.diskImage.numTracks - 1
-                );
-                fdc.activeDrive.currentSectorIdx = 0;
-                fdc.driveState = fdc.FDC_SEEKING;
+                ));
             } else {
                 fdc.driveState = fdc.FDC_ERROR;
             }
@@ -924,7 +1357,7 @@ const Floppy_Drive_A = {
     /** @type {string} Drive identifier used in UI elements. */
     name:             "drivea",
     /** @type {string[]} Accepted file extensions for disk image uploads. */
-    validExtensions:  ["dsk", "edsk"],
+    validExtensions:  ["dsk", "edsk", "zip"],
     /** @type {Function} Parser function used to decode disk image files. */
     parserFunc:       DSK_Parser.parseFile,
     /** @type {Object|null} Archive object for zip-wrapped disk images. */
@@ -957,7 +1390,7 @@ const Floppy_Drive_A = {
  */
 const Floppy_Drive_B = {
     name:             "driveb",
-    validExtensions:  ["dsk", "edsk"],
+    validExtensions:  ["dsk", "edsk", "zip"],
     parserFunc:       DSK_Parser.parseFile,
     archiveObj:       null,
     diskImage:        null,

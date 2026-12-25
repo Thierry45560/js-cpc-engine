@@ -94,13 +94,29 @@ class Z80_CPU {
                 throw new Error(`Z80_CPU: bus.${fn} must be a function.`);
         }
 
-        // Direct references — avoids repeated property chains in hot paths
-        this._readBus  = bus.readMemory.bind(bus);
-        this._writeBus = bus.writeMemory.bind(bus);
+        // Direct references — avoids repeated property chains in hot paths.
+        // When the host exposes the real managers (CPC_Bus), bind directly to
+        // them instead of going through an intermediate arrow wrapper.
+        this._ga = bus.ga || null;
+        if (bus.mem && typeof bus.mem.readMemory === 'function' &&
+            typeof bus.mem.writeMemory === 'function') {
+            this._readBus  = bus.mem.readMemory.bind(bus.mem);
+            this._writeBus = bus.mem.writeMemory.bind(bus.mem);
+        } else {
+            this._readBus  = bus.readMemory.bind(bus);
+            this._writeBus = bus.writeMemory.bind(bus);
+        }
         this._read     = this._readBus;
         this._write    = this._writeBus;
-        this._readIO  = bus.readIO.bind(bus);
-        this._ticks   = bus.executeTicks.bind(bus);
+        if (bus.io && typeof bus.io.readIO === 'function')
+            this._readIO = bus.io.readIO.bind(bus.io);
+        else
+            this._readIO = bus.readIO.bind(bus);
+        // Always go through the bus wrapper: Emulator_Core.js is loaded after
+        // CPC_Bus.js, so the wrapper resolves it lazily at call time. Binding
+        // directly to a `bus.core` captured at load time picked up the no-op
+        // stub and made `tStates` never advance (infinite loop in loopFast).
+        this._ticks = bus.executeTicks.bind(bus);
         this._intStat = bus.getIntStatus.bind(bus);
         this._ackInt  = bus.acknowledgeInterrupt.bind(bus);
 
@@ -204,7 +220,7 @@ class Z80_CPU {
     exec() {
         let opcode;
         if (this.isPrefixCB) {
-            opcode = this.fetchOpcode(); this.isPrefixCB = false; this.opcodes[opcode]();
+            opcode = this.fetchOpcode(); this.isPrefixCB = false; this.isPrefix = true; this.opcodes[opcode]();
         } else if (this.interruptPending) {
             // Instruction-start tracking, in priority order
             // history > trace > hook. Deliberately INLINE (not a call):
@@ -218,8 +234,9 @@ class Z80_CPU {
             } else if (this.trace) this.trace.m1(this.regPC);
             else if (this.onInstruction) this.onInstruction(this.regPC);
 
+            this.isPrefix = true;
             opcode = this.fetchOpcode(); this.iff2 = this.iff1 = 1; this.interruptPending = false; this.opcodes[opcode]();
-        } else if (this._intStat() !== 0 && this.iff1) {
+        } else if (this.iff1 && (this._ga !== null ? this._ga.gaIntStatus !== 0 : this._intStat() !== 0)) {
             if (this.isPrefix) this._ticks(1);
             this.handleInterrupt();
         } else {
@@ -232,9 +249,9 @@ class Z80_CPU {
             } else if (this.trace) this.trace.m1(this.regPC);
             else if (this.onInstruction) this.onInstruction(this.regPC);
 
+            this.isPrefix = true;
             opcode = this.fetchOpcode(); this.opcodes[opcode]();
         }
-        this.isPrefix = true;
     }
 
     /**
@@ -627,7 +644,7 @@ class Z80_CPU {
 		}
 		if (carry || aBefore > 0x99) {
 			correction |= 0x60;
-			carry = MASK_C; // Le carry devient/reste 1
+			carry = MASK_C; // Carry becomes/stays 1
 		}
 
 		if (nFlag) {
@@ -811,27 +828,54 @@ class Z80_CPU {
                 this.opcodes[0x35] = this.op_DEC_HL.bind(this);
                 this.opcodes[0x36] = this.op_LD_HL_n.bind(this);
             } else {
-                this.opcodes[0x04 | (r << 3)] = () => this.op_INC_r(r);
-                this.opcodes[0x05 | (r << 3)] = () => this.op_DEC_r(r);
-                this.opcodes[0x06 | (r << 3)] = () => this.op_LD_r_n(r);
+                const ri = R8_MAP[r];
+                this.opcodes[0x04 | (r << 3)] = () => {
+                    this._ticks(1); this.r8[ri] = this.inc8(this.r8[ri]);
+                };
+                this.opcodes[0x05 | (r << 3)] = () => {
+                    this._ticks(1); this.r8[ri] = this.dec8(this.r8[ri]);
+                };
+                this.opcodes[0x06 | (r << 3)] = () => {
+                    const v = this.fetchByte(); this._ticks(2); this.r8[ri] = v;
+                };
             }
         }
 
         for (let dest = 0; dest < 8; dest++) {
             for (let src = 0; src < 8; src++) {
                 const op = 0x40 | (dest << 3) | src;
-                if (dest === 6 && src === 6) this.opcodes[op] = this.op_HALT.bind(this);
-                else if (dest === 6)         this.opcodes[op] = () => this.op_LD_HL_r(src);
-                else if (src === 6)          this.opcodes[op] = () => this.op_LD_r_HL(dest);
-                else                         this.opcodes[op] = () => this.op_LD_r_r(dest, src);
+                if (dest === 6 && src === 6) {
+                    this.opcodes[op] = this.op_HALT.bind(this);
+                } else if (dest === 6) {
+                    const si = R8_MAP[src];
+                    this.opcodes[op] = () => {
+                        this._ticks(2); this._write(this.r16[2], this.r8[si]);
+                    };
+                } else if (src === 6) {
+                    const di = R8_MAP[dest];
+                    this.opcodes[op] = () => {
+                        this._ticks(2); this.r8[di] = this._read(this.r16[2]);
+                    };
+                } else {
+                    const di = R8_MAP[dest], si = R8_MAP[src];
+                    this.opcodes[op] = () => {
+                        this._ticks(1); this.r8[di] = this.r8[si];
+                    };
+                }
             }
         }
 
-        const aluOps = [
-            (s) => this.op_ADD_A_r(s), (s) => this.op_ADC_A_r(s),
-            (s) => this.op_SUB_r(s),   (s) => this.op_SBC_A_r(s),
-            (s) => this.op_AND_r(s),   (s) => this.op_XOR_r(s),
-            (s) => this.op_OR_r(s),    (s) => this.op_CP_r(s)
+        // Specialised ALU register opcodes: one direct function per (op, reg),
+        // no intermediate closure call and no R8_MAP lookup at runtime.
+        const aluDirect = [
+            (s) => () => { this._ticks(1); this.add8(this.r8[s], 0); },
+            (s) => () => { this._ticks(1); this.add8(this.r8[s], this.r8[6] & 1); },
+            (s) => () => { this._ticks(1); this.sub8(this.r8[s], 0); },
+            (s) => () => { this._ticks(1); this.sub8(this.r8[s], this.r8[6] & 1); },
+            (s) => () => { this._ticks(1); this.and8(this.r8[s]); },
+            (s) => () => { this._ticks(1); this.xor8(this.r8[s]); },
+            (s) => () => { this._ticks(1); this.or8(this.r8[s]); },
+            (s) => () => { this._ticks(1); this.cp8(this.r8[s]); }
         ];
         const aluHL = [
             this.op_ADD_A_HL.bind(this), this.op_ADC_A_HL.bind(this),
@@ -842,7 +886,8 @@ class Z80_CPU {
         for (let type = 0; type < 8; type++) {
             for (let src = 0; src < 8; src++) {
                 const op = 0x80 | (type << 3) | src;
-                this.opcodes[op] = (src === 6) ? aluHL[type] : () => aluOps[type](src);
+                if (src === 6) this.opcodes[op] = aluHL[type];
+                else this.opcodes[op] = aluDirect[type](R8_MAP[src]);
             }
         }
 

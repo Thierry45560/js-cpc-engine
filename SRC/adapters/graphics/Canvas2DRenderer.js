@@ -2,7 +2,7 @@
  * @file Canvas2DRenderer.js
  * @module Canvas2DRenderer
  *
- * Canvas 2D fallback renderer for the JS CPC emulator.
+ * Canvas 2D fallback renderer for the JS-CPC emulator.
  * Registered as a global on `window.Canvas2DRenderer`.
  * Compatible with a plain `<script src="…">` include — no module bundler required.
  *

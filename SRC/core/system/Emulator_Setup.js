@@ -2,7 +2,7 @@
 
 /**
  * @module Emulator_Setup
- * @description Browser bootstrap for the JS CPC emulator.
+ * @description Browser bootstrap for the JS-CPC emulator.
  *
  * Responsibilities:
  *   - Global utility functions: cookie helpers, elapsed-time timer, error handler.
@@ -15,7 +15,7 @@
  * Load order (index.html):
  *   1. Utils.js          — (this file now contains the utilities inline)
  *   2. Config.js         — Config_Manager
- *   3. Emulator_Core.js  — Emulator_Core, turboStart/Stop, toggleTurbo
+ *   3. Emulator_Core.js  — Emulator_Core, turboStart/Stop, setTurboSpeed
  *   4. Emulator_Setup.js — this file
  */
 
@@ -112,6 +112,7 @@ const AppMain = {
   checkCompatibility() {
     const canvas = document.getElementById("screen");
     let ok = Video_Hardware.init(canvas);
+    if (typeof CPC_LIGHTGUN !== "undefined") CPC_LIGHTGUN.init(canvas);
     const journal = () => document.querySelector("#error-log");
 
     if (typeof Object.seal === "undefined") {
@@ -138,7 +139,7 @@ const AppMain = {
     if (!ok) {
       const log = journal();
       if (log) {
-        log.insertAdjacentHTML("afterbegin", "<div>JS CPC won't work on this browser:</div><ul>");
+        log.insertAdjacentHTML("afterbegin", "<div>JS-CPC won't work on this browser:</div><ul>");
         log.insertAdjacentHTML("beforeend", "</ul>");
         log.style.display = '';
       }
@@ -239,7 +240,7 @@ const AppMain = {
       const radio = document.querySelector("input[type=radio][name=crtc][value=" + crtcVal + "]");
       if (radio) radio.checked = true;
     }
-    if (machine === "boot_6128plus" || machine === "boot_464plus") {
+    if (machine === "boot_6128plus" || machine === "boot_464plus" || machine === "boot_gx4000") {
       const cart = document.querySelector("#fieldset-cart");
       if (cart) cart.style.display = '';
     }
@@ -256,7 +257,10 @@ const AppMain = {
     // lower ROM).
     const CPR_PATH = (typeof getSystemCartPath === "function")
       ? getSystemCartPath(lang) : "ROM/english/CPC_PLUS.CPR";
-    const needsCpr = (machine === "boot_6128plus" || machine === "boot_464plus")
+    // Only the 6128 Plus falls back to the system cartridge (BASIC/AMSDOS +
+    // Burnin' Rubber). The GX4000 has no BASIC and boots its OS alone without
+    // a cartridge; the 464 Plus is a classic 464 until a game CPR is mounted.
+    const needsCpr = (machine === "boot_6128plus")
       && !window.files?.[CPR_PATH];
 
     const barre = document.querySelector("#status");
@@ -363,7 +367,11 @@ const AppMain = {
 
     // Replacement for `$(document).ready(fn)`.
     // `demarrer` is declared inside the IIFE, so the guard is placed here too.
-    if (document.readyState === 'loading') {
+    // The scripts are loaded with `defer`: at this point readyState is
+    // "interactive", but DOMContentLoaded has not fired yet.
+    // We therefore wait for the event so the other deferred scripts
+    // (cpc-blank.js, which extends CPU_Z80.updateUI) run before seal().
+    if (document.readyState === 'loading' || document.readyState === 'interactive') {
         document.addEventListener('DOMContentLoaded', demarrer, { once: true });
     } else {
         demarrer();
@@ -379,7 +387,7 @@ const AppMain = {
  * Reflects the active rendering backend on the page's video-filter selector.
  *
  * The selector (`#btn-filter`) is present on game.html, the generated
- * jeux/*.html pages and cpc-blank.html. Post-processing filters live in the
+ * jeux/*.html pages and emulateur-amstrad-cpc.html. Post-processing filters live in the
  * WebGPU fragment shader, so the control is disabled and explained when the
  * emulator falls back to Canvas 2D.
  *
@@ -473,18 +481,19 @@ function _installWebGPUAsync() {
 
     const gpu = new WebGPURenderer();
 
-    // Le tampon fait vh.width px mais Display.display() en rogne 15 à gauche
-    // (putImageData à -15) : la texture GPU ne garde que l'image visible.
+    // The buffer is vh.width px wide, but Display.display() crops 15 px on
+    // the left (putImageData at -15): the GPU texture keeps only the visible image.
     const CROP_X = 15;
     gpu.init(gpuCanvas, canvas2d, vh.width - CROP_X, vh.height, vh.width, CROP_X).then(function (ok) {
         if (!ok) { gpuCanvas.remove(); _syncFilterSelector("canvas2d"); return; }
 
         const origDisplay = vh.display;
         vh.display = function () {
-            const start = Math.max(this.pixelIndex, this._getLineBufferOffset());
+            const start = Math.max(this.pixelIndex, Display_Sync_Manager.lineBufferOffset);
             this.pixelBuffer32.fill(this.opaqueAlpha, start < 0 ? 0 : start);
             this.frameCounter++;
             gpu.uploadAndDisplay(this.imageData);
+            this.notifyFrame();
         };
 
         canvas2d.style.visibility = "hidden";
@@ -541,3 +550,207 @@ function _installWebGPUAsync() {
         _syncFilterSelector("canvas2d");
     });
 }
+
+
+// ---------------------------------------------------------------------------
+// CPC_ScreenWindow — optional separate video window (WebGPU)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mirrors the CPC framebuffer in a separate browser window on demand.
+ *
+ * The popup owns a plain canvas; rendering is driven from this window through
+ * `WebGPURenderer` (same pipeline and filters as the main screen) when
+ * WebGPU is available, with a Canvas 2D crop fallback otherwise. Frames are
+ * pushed by the `Video_Hardware.frameHooks` hook, so the feature works with
+ * Canvas 2D, WebGPU and turbo display paths alike.
+ *
+ * @namespace CPC_ScreenWindow
+ */
+const CPC_ScreenWindow = {
+    _popup: null,
+    _poll: null,
+    _hook: null,
+    _gpu: null,
+    _ctx2d: null,
+    _canvas: null,
+    _cropped: null,
+    /** Optional callback `(open) => void` for the toolbar button state. */
+    onState: null,
+
+    /** True while the separate window is open. */
+    isOpen() {
+        return !!(this._popup && !this._popup.closed);
+    },
+
+    /**
+     * Opens (or focuses) the separate video window.
+     * @returns {Promise<boolean>} `true` once the window is ready.
+     */
+    async open() {
+        if (this.isOpen()) {
+            try { this._popup.focus(); } catch (e) { /* ignore */ }
+            return true;
+        }
+        const availW = (typeof screen !== 'undefined' && screen.availWidth) ? screen.availWidth : 1280;
+        const width  = Math.min(1280, Math.max(800, Math.round(availW * 0.65)));
+        const height = Math.round(width * 272 / 768) + 48;
+        const left   = Math.max(0, Math.round((availW - width) / 2));
+        let popup;
+        try {
+            popup = window.open('', 'jscpc-screen',
+                `popup=yes,width=${width},height=${height},left=${left},top=40`);
+        } catch (e) { popup = null; }
+        if (!popup) {
+            alert("Fenêtre d'écran bloquée : autorisez les pop-ups pour ce site.");
+            return false;
+        }
+        this._popup = popup;
+        try {
+            popup.document.open();
+            popup.document.write(
+                '<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">' +
+                '<title>JS-CPC — Écran séparé</title><style>' +
+                'html,body{margin:0;width:100%;height:100%;background:#000;overflow:hidden}' +
+                '#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}' +
+                'canvas{display:block;background:#000;image-rendering:auto}' +
+                '#mode{position:fixed;left:10px;top:8px;color:#89b4fa;font:12px monospace;' +
+                'opacity:.75;pointer-events:none;text-shadow:0 0 4px #000}' +
+                '</style></head><body><div id="stage"><canvas id="popup-screen"></canvas></div>' +
+                '<div id="mode">JS-CPC</div></body></html>'
+            );
+            popup.document.close();
+        } catch (e) {
+            console.warn('[CPC_ScreenWindow] Document popup inaccessible : ' + (e && e.message));
+            try { popup.close(); } catch (e2) { /* ignore */ }
+            this._popup = null;
+            return false;
+        }
+
+        const canvas = popup.document.getElementById('popup-screen');
+        const modeEl = popup.document.getElementById('mode');
+        const self = this;
+        this._canvas = canvas;
+        this._gpu = null;
+        this._ctx2d = null;
+        this._cropped = null;
+
+        const layout = function () {
+            if (!self._popup || self._popup.closed || !self._canvas) return;
+            const vw = Math.max(1, popup.innerWidth);
+            const vh = Math.max(1, popup.innerHeight);
+            const aspect = 768 / 272;
+            let cssW = vw;
+            let cssH = vw / aspect;
+            if (cssH > vh) { cssH = vh; cssW = vh * aspect; }
+            canvas.style.width  = Math.floor(cssW) + 'px';
+            canvas.style.height = Math.floor(cssH) + 'px';
+            if (self._gpu) {
+                const dpr = Math.min(popup.devicePixelRatio || 1, 2);
+                const w = Math.max(1, Math.round(cssW * dpr));
+                const h = Math.max(1, Math.round(cssH * dpr));
+                if (canvas.width  !== w) canvas.width  = w;
+                if (canvas.height !== h) canvas.height = h;
+            } else if (self._ctx2d) {
+                if (canvas.width  !== 768) canvas.width  = 768;
+                if (canvas.height !== 272) canvas.height = 272;
+            }
+        };
+        this._layout = layout;
+        try { popup.addEventListener('resize', layout); } catch (e) { /* ignore */ }
+
+        let gpuOk = false;
+        try {
+            if (typeof WebGPURenderer !== 'undefined' && navigator.gpu) {
+                const gpu = new WebGPURenderer();
+                const ok = await gpu.init(canvas, null, 768, 272, 783, 15);
+                if (ok) {
+                    gpuOk = true;
+                    self._gpu = gpu;
+                    const mainGpu = window._cpcGpuRenderer;
+                    const filter = (mainGpu && typeof mainGpu.getFilter === 'function')
+                        ? mainGpu.getFilter()
+                        : (parseFloat(document.getElementById('btn-filter')?.value) || 0);
+                    gpu.setFilter(filter);
+                    if (modeEl) modeEl.textContent = 'JS-CPC — WebGPU';
+                }
+            }
+        } catch (e) {
+            console.warn('[CPC_ScreenWindow] WebGPU indisponible : ' + (e && e.message));
+        }
+
+        if (!gpuOk) {
+            this._ctx2d = canvas.getContext('2d');
+            if (!this._ctx2d) {
+                console.warn('[CPC_ScreenWindow] Canvas 2D indisponible dans la fenêtre séparée.');
+                this.close();
+                return false;
+            }
+            this._cropped = this._ctx2d.createImageData(768, 272);
+            if (modeEl) modeEl.textContent = 'JS-CPC — Canvas 2D (WebGPU indisponible)';
+        }
+        layout();
+
+        const pushFrame = (vh) => {
+            if (!self._popup || self._popup.closed) { self._handleClosed(); return; }
+            if (self._gpu) {
+                const mainGpu = window._cpcGpuRenderer;
+                const wanted = (mainGpu && typeof mainGpu.getFilter === 'function')
+                    ? mainGpu.getFilter()
+                    : (parseFloat(document.getElementById('btn-filter')?.value) || 0);
+                if (self._gpu.getFilter() !== wanted) self._gpu.setFilter(wanted);
+                self._gpu.uploadAndDisplay(vh.imageData);
+            } else if (self._ctx2d && self._cropped && vh.imageData) {
+                const src = vh.imageData.data;
+                const dst = self._cropped.data;
+                const sw = vh.width;
+                for (let y = 0; y < 272; y++) {
+                    const so = (y * sw + 15) * 4;
+                    dst.set(src.subarray(so, so + 768 * 4), y * 768 * 4);
+                }
+                self._ctx2d.putImageData(self._cropped, 0, 0);
+            }
+        };
+        this._hook = pushFrame;
+        if (typeof Video_Hardware !== 'undefined' && Array.isArray(Video_Hardware.frameHooks)) {
+            Video_Hardware.frameHooks.push(pushFrame);
+        }
+        this._poll = setInterval(function () {
+            if (!self.isOpen()) self._handleClosed();
+        }, 400);
+
+        if (typeof Video_Hardware !== 'undefined' && Video_Hardware.imageData) pushFrame(Video_Hardware);
+        if (typeof this.onState === 'function') this.onState(true);
+        return true;
+    },
+
+    _handleClosed() {
+        if (!this._popup && !this._hook && !this._poll) return;
+        if (this._poll) { clearInterval(this._poll); this._poll = null; }
+        if (this._hook && typeof Video_Hardware !== 'undefined' && Array.isArray(Video_Hardware.frameHooks)) {
+            const i = Video_Hardware.frameHooks.indexOf(this._hook);
+            if (i >= 0) Video_Hardware.frameHooks.splice(i, 1);
+        }
+        this._hook = null;
+        this._popup = null;
+        this._gpu = null;
+        this._ctx2d = null;
+        this._canvas = null;
+        this._cropped = null;
+        if (typeof this.onState === 'function') this.onState(false);
+    },
+
+    /** Closes the separate window if it is open. */
+    close() {
+        try { if (this._popup && !this._popup.closed) this._popup.close(); } catch (e) { /* ignore */ }
+        this._handleClosed();
+    },
+
+    /** Opens the window if closed, closes it if open. */
+    toggle() {
+        if (this.isOpen()) { this.close(); return false; }
+        this.open();
+        return true;
+    },
+};
+window.CPC_ScreenWindow = CPC_ScreenWindow;

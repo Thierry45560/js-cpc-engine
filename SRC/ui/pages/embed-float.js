@@ -1,13 +1,12 @@
 /**
  * @file        embed-float.js
- * @description Fenêtre volante de l'émulateur JS-CPC : affiche play.html dans
- *              une iframe posée au-dessus de la page hôte. Contrairement à
- *              window.open(), aucune fenêtre du navigateur n'est créée : ni
- *              barre d'adresse, ni blocage de popup.
+ * @description Floating window of the JS-CPC emulator: displays play.html in
+ *              an iframe placed above the host page. Unlike window.open(), no
+ *              browser window is created: no address bar, no popup blocking.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — L'Amstrad dans votre Navigateur
- * @usage       Charger ce script une fois par page, puis appeler
- *              JSCPCFloat.open(urlPlayHtml, largeur, hauteur).
+ * @project     JS-CPC V2 — L'Amstrad dans votre navigateur
+ * @usage       Load this script once per page, then call
+ *              JSCPCFloat.open(urlPlayHtml, width, height).
  */
 
 'use strict';
@@ -17,7 +16,7 @@ var JSCPCFloat = (function () {
     var BAR_H  = 34;
     var CSS_ID = 'jscpc-float-css';
 
-    // Page hôte en français, anglais ou espagnol (pages /en/ et /es/).
+    // Host page in French, English or Spanish (pages /en/ and /es/).
     var LANG = (document.documentElement.lang || 'fr').slice(0, 2);
     var LABELS = {
         fr: { close: 'Fermer', frame: 'JS-CPC — émulateur Amstrad CPC' },
@@ -52,7 +51,7 @@ var JSCPCFloat = (function () {
         '.jscpc-float-body{overflow:hidden}' +
         '.jscpc-float-body iframe{border:0;display:block;background:#000}';
 
-    /** Ajoute la feuille de styles de la fenêtre (une seule fois). */
+    /** Adds the window stylesheet (once only). */
     function injectCss() {
         if (document.getElementById(CSS_ID)) return;
         var style = document.createElement('style');
@@ -61,7 +60,7 @@ var JSCPCFloat = (function () {
         (document.head || document.documentElement).appendChild(style);
     }
 
-    /** Construit la fenêtre au premier appel, puis la réutilise. */
+    /** Builds the window on the first call, then reuses it. */
     function ensure() {
         if (veil) return;
         injectCss();
@@ -71,7 +70,7 @@ var JSCPCFloat = (function () {
         veil.hidden = true;
         veil.setAttribute('role', 'dialog');
         veil.setAttribute('aria-modal', 'true');
-        veil.setAttribute('aria-label', 'JS-CPC — émulateur Amstrad CPC');
+        veil.setAttribute('aria-label', LABELS.frame);
 
         win = document.createElement('div');
         win.className = 'jscpc-float-win';
@@ -100,7 +99,7 @@ var JSCPCFloat = (function () {
         veil.appendChild(win);
         document.body.appendChild(veil);
 
-        // Clic sur le fond assombri (hors fenêtre) : fermer.
+        // Click on the dimmed backdrop (outside the window): close.
         veil.addEventListener('pointerdown', function (e) {
             if (e.target === veil) closeWindow();
         });
@@ -119,8 +118,8 @@ var JSCPCFloat = (function () {
     }
 
     /**
-     * Ajuste la fenêtre à l'écran : l'iframe est réduite (proportionnellement)
-     * plutôt que de faire déborder la fenêtre et d'afficher des ascenseurs.
+     * Fits the window to the screen: the iframe is scaled down proportionally
+     * rather than making the window overflow and show scrollbars.
      * @returns {void}
      */
     function fit() {
@@ -139,7 +138,7 @@ var JSCPCFloat = (function () {
         win.style.height = (shownH + BAR_H) + 'px';
     }
 
-    /* ── Déplacement par la barre de titre ─────────────────────────────── */
+    /* ── Dragging via the title bar ────────────────────────────────────── */
 
     /**
      * @param {PointerEvent} e
@@ -148,9 +147,9 @@ var JSCPCFloat = (function () {
     function startDrag(e) {
         if (e.button !== 0 || e.target.closest('.jscpc-float-close')) return;
         drag = { x: e.clientX, y: e.clientY, tx: tx, ty: ty };
-        // La capture garde les événements même quand le pointeur passe au-dessus
-        // de l'iframe (sinon le déplacement s'arrête net).
-        try { bar.setPointerCapture(e.pointerId); } catch (err) { /* silencieux */ }
+        // Capture keeps the events even when the pointer moves over the
+        // iframe (otherwise dragging stops dead).
+        try { bar.setPointerCapture(e.pointerId); } catch (err) { /* silent */ }
         e.preventDefault();
     }
 
@@ -166,16 +165,16 @@ var JSCPCFloat = (function () {
     function endDrag(e) {
         if (!drag) return;
         drag = null;
-        try { bar.releasePointerCapture(e.pointerId); } catch (err) { /* silencieux */ }
+        try { bar.releasePointerCapture(e.pointerId); } catch (err) { /* silent */ }
     }
 
-    /* ── Ouverture / fermeture ─────────────────────────────────────────── */
+    /* ── Opening / closing ─────────────────────────────────────────────── */
 
     /**
-     * Ouvre (ou réutilise) la fenêtre volante sur une URL de play.html.
-     * @param {string} url  URL de play.html (avec ses paramètres).
-     * @param {number} w    Largeur de l'écran en pixels.
-     * @param {number} h    Hauteur de l'écran en pixels (sans la barre de titre).
+     * Opens (or reuses) the floating window on a play.html URL.
+     * @param {string} url  play.html URL (with its parameters).
+     * @param {number} w    Screen width in pixels.
+     * @param {number} h    Screen height in pixels (without the title bar).
      * @returns {void}
      */
     function open(url, w, h) {
@@ -202,7 +201,7 @@ var JSCPCFloat = (function () {
         fit();
     }
 
-    /** Ferme la fenêtre et arrête l'émulateur (l'iframe est retirée). */
+    /** Closes the window and stops the emulator (the iframe is removed). */
     function closeWindow() {
         if (!veil || veil.hidden) return;
         veil.hidden = true;

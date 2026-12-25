@@ -1,6 +1,6 @@
 /**
  * @file loader.js
- * @description Sequential async script loader for the JS CPC emulator.
+ * @description Sequential async script loader for the JS-CPC emulator.
  *
  * Loads all emulator modules in strict dependency order using an async IIFE.
  * Each script tag is created with `async = false` so the browser executes them

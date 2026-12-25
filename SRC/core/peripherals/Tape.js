@@ -143,6 +143,488 @@ const WAV_Parser = {
 
 
 // ---------------------------------------------------------------------------
+// TZX / CDT parser
+// ---------------------------------------------------------------------------
+
+/**
+ * Builds a PCM 8-bit mono buffer from a stream of pulses.
+ *
+ * The tape deck consumes 125 kHz samples whose MSB is the signal level; the
+ * builder emits square pulses at a lower rate (44.1 kHz, like createBlankTape)
+ * and Tape_Sample_Manager resamples on read.
+ *
+ * @param {number} rate - Output sample rate in Hz.
+ */
+function TzxAudioBuilder(rate) {
+    this.rate  = rate;
+    this.parts = [];
+    this.total = 0;
+    this.level = 0;
+}
+
+/**
+ * Appends `count` samples at a constant level.
+ * @param {number} level - 0 or 1.
+ * @param {number} count - Sample count.
+ */
+TzxAudioBuilder.prototype._emit = function (level, count) {
+    if (count <= 0) return;
+    const samples = new Uint8Array(count);
+    if (level) samples.fill(255);
+    this.parts.push(samples);
+    this.total += count;
+};
+
+/**
+ * Emits one pulse of the given duration and flips the signal level.
+ * @param {number} us - Pulse duration in microseconds.
+ */
+TzxAudioBuilder.prototype.pulse = function (us) {
+    this._emit(this.level, Math.max(1, Math.round(us * this.rate / 1e6)));
+    this.level ^= 1;
+};
+
+/**
+ * Forces the signal level without toggling (direct recording / signal level).
+ * @param {number} level - 0 or 1.
+ * @param {number} us    - Duration in microseconds.
+ */
+TzxAudioBuilder.prototype.hold = function (level, us) {
+    this.level = level ? 1 : 0;
+    this._emit(this.level, Math.max(0, Math.round(us * this.rate / 1e6)));
+};
+
+/**
+ * Appends silence (level 0) for the given duration.
+ * @param {number} ms - Duration in milliseconds.
+ */
+TzxAudioBuilder.prototype.silence = function (ms) {
+    // A high sample separates the last pulse from the silence: without it,
+    // two consecutive low levels merge and the end of the last bit is stretched.
+    if (this.level === 0 && ms > 0) this._emit(1, 1);
+    this.level = 0;
+    this._emit(0, Math.round(ms * this.rate / 1000));
+};
+
+/**
+ * Concatenates every emitted part into a Tape_Sample_Manager.
+ * @returns {Object} Initialised Tape_Sample_Manager at 125 kHz.
+ */
+TzxAudioBuilder.prototype.finish = function () {
+    const out = new Uint8Array(this.total);
+    let offset = 0;
+    for (const part of this.parts) {
+        out.set(part, offset);
+        offset += part.length;
+    }
+    const tape = Object.create(Tape_Sample_Manager);
+    tape.initialize(out, this.rate, 125_000);
+    return tape;
+};
+
+/**
+ * @namespace TZX_Parser
+ * @description Reads TZX and CDT cassette images and synthesises the PCM signal
+ * the CPC tape deck expects.
+ *
+ * Both formats share the "ZXTape!" container: CDT is a TZX whose blocks carry
+ * CPC timings. Durations in the file are TZX ticks (3 500 000 per second), i.e.
+ * microseconds = ticks / 3.5. Standard CPC timings therefore come out as the
+ * ROM loader expects them: pilot 2 168 ticks (619 µs), bit-0 855 (244 µs),
+ * bit-1 1 710 (489 µs).
+ *
+ * Supported blocks: 0x10 standard speed, 0x11 turbo, 0x12 pure tone, 0x13 pulse
+ * sequence, 0x14 pure data, 0x15 direct recording, 0x18 CSW recording (RLE and
+ * Z-RLE), 0x19 generalised data, 0x20 pause, 0x21/0x22 groups, 0x23 jump,
+ * 0x24/0x25 loops, 0x26/0x27 call/return, 0x2A stop-if-48K, 0x2B signal level,
+ * and the metadata blocks (0x28, 0x30–0x35, 0x40, 0x5A), which are skipped. An
+ * unknown block stops the conversion instead of producing noise.
+ *
+ * CSW Z-RLE payloads are inflated through libs/inflate.js, which the emulator
+ * pages already load for ZIP decoding.
+ */
+const TZX_Parser = {
+
+    /** @type {number} Output PCM rate; same as createBlankTape(). */
+    SAMPLE_RATE: 44100,
+
+    /**
+     * Parses a TZX/CDT image into a playable tape.
+     * @param {Uint8Array} data - Raw file bytes.
+     * @returns {Object|false} Tape_Sample_Manager, or false on error.
+     */
+    parseFile(data) {
+        if (data.length < 10 || bytesToString(data, 0, 7) !== "ZXTape!") {
+            return this._err("signature TZX/CDT absente");
+        }
+
+        const audio = new TzxAudioBuilder(this.SAMPLE_RATE);
+        const loops = [];
+        const calls = [];
+        let pos = 10;
+        let guard = 0;
+
+        /** Little-endian 24-bit read (block lengths of data blocks). */
+        const read24 = (o) => data[o] | (data[o + 1] << 8) | (data[o + 2] << 16);
+
+        /** Converts a TZX tick count to microseconds. */
+        const us = (ticks) => ticks / 3.5;
+
+        /** Emits pilot tone, sync pulses and the first data pulse. */
+        const pilot = (pilotTicks, sync1, sync2, count) => {
+            for (let i = 0; i < count; i++) audio.pulse(us(pilotTicks));
+            audio.pulse(us(sync1));
+            audio.pulse(us(sync2));
+        };
+
+        /** Emits one byte, MSB first (CPC cassette format), two pulses per bit. */
+        const byte = (value, bit0, bit1, bits = 8) => {
+            for (let i = 7; i >= 8 - bits; i--) {
+                const t = (value >> i) & 1 ? bit1 : bit0;
+                audio.pulse(us(t));
+                audio.pulse(us(t));
+            }
+        };
+
+        while (pos < data.length && guard++ < 200_000) {
+            const id = data[pos++];
+
+            switch (id) {
+
+                case 0x10: {   // Standard speed data
+                    const pause = read16bitLE(data, pos); pos += 2;
+                    const len   = read16bitLE(data, pos); pos += 2;
+                    pos = this._pay(audio, data, pos, len, () => {
+                        pilot(2168, 667, 735, 3223);
+                        for (let i = 0; i < len; i++) byte(data[pos + i], 855, 1710);
+                    });
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x11: {   // Turbo speed data
+                    const pilotTicks = read16bitLE(data, pos); pos += 2;
+                    const sync1      = read16bitLE(data, pos); pos += 2;
+                    const sync2      = read16bitLE(data, pos); pos += 2;
+                    const bit0       = read16bitLE(data, pos); pos += 2;
+                    const bit1       = read16bitLE(data, pos); pos += 2;
+                    const pilotCount = read16bitLE(data, pos); pos += 2;
+                    const usedBits   = data[pos++] || 8;
+                    const pause      = read16bitLE(data, pos); pos += 2;
+                    const len        = read24(pos); pos += 3;
+                    pos = this._pay(audio, data, pos, len, () => {
+                        pilot(pilotTicks, sync1, sync2, pilotCount);
+                        for (let i = 0; i < len; i++) {
+                            const bits = (i === len - 1) ? usedBits : 8;
+                            byte(data[pos + i], bit0, bit1, bits);
+                        }
+                    });
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x12: {   // Pure tone
+                    const pulseTicks = read16bitLE(data, pos); pos += 2;
+                    const count      = read16bitLE(data, pos); pos += 2;
+                    for (let i = 0; i < count; i++) audio.pulse(us(pulseTicks));
+                    break;
+                }
+
+                case 0x13: {   // Pulse sequence
+                    const count = data[pos++];
+                    for (let i = 0; i < count; i++) {
+                        audio.pulse(us(read16bitLE(data, pos)));
+                        pos += 2;
+                    }
+                    break;
+                }
+
+                case 0x14: {   // Pure data
+                    const bit0  = read16bitLE(data, pos); pos += 2;
+                    const bit1  = read16bitLE(data, pos); pos += 2;
+                    const used  = data[pos++] || 8;
+                    const pause = read16bitLE(data, pos); pos += 2;
+                    const len   = read24(pos); pos += 3;
+                    pos = this._pay(audio, data, pos, len, () => {
+                        for (let i = 0; i < len; i++) {
+                            const bits = (i === len - 1) ? used : 8;
+                            byte(data[pos + i], bit0, bit1, bits);
+                        }
+                    });
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x15: {   // Direct recording
+                    const sampleTicks = read16bitLE(data, pos); pos += 2;
+                    const pause       = read16bitLE(data, pos); pos += 2;
+                    const used        = data[pos++] || 8;
+                    const len         = read24(pos); pos += 3;
+                    pos = this._pay(audio, data, pos, len, () => {
+                        for (let i = 0; i < len; i++) {
+                            const bits = (i === len - 1) ? used : 8;
+                            for (let b = 0; b < bits; b++) {
+                                audio.hold((data[pos + i] >> b) & 1, us(sampleTicks));
+                            }
+                        }
+                    });
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x18: {   // CSW recording: 4-byte block length, then CSW header
+                    const blockLen = read32bitLE(data, pos); pos += 4;
+                    const end = Math.min(data.length, pos + blockLen);
+                    if (end <= pos) { pos = end; break; }
+                    const pause  = read16bitLE(data, pos);
+                    const rate   = data[pos + 2] | (data[pos + 3] << 8) | (data[pos + 4] << 16);
+                    const method = data[pos + 5];
+                    let body = data.subarray(pos + 10, end);
+                    pos = end;
+                    if (method === 2) {   // Z-RLE: raw deflate stream
+                        try {
+                            body = (typeof inflate === 'function') ? inflate(body) : null;
+                        } catch (e) {
+                            body = null;
+                        }
+                        if (!body) {
+                            console.warn('[TZX Parser] CSW Z-RLE illisible : bloc ignore');
+                        }
+                    }
+                    if (body && body.length && rate > 0) {
+                        const sampleUs = 1e6 / rate;
+                        let level = 0;
+                        for (let i = 0; i < body.length;) {
+                            let pulses = body[i++];
+                            if (pulses === 0) {
+                                if (i + 4 > body.length) break;
+                                pulses = (body[i] | (body[i + 1] << 8) |
+                                          (body[i + 2] << 16) | (body[i + 3] * 0x1000000));
+                                i += 4;
+                            }
+                            if (!(pulses > 0) || pulses > 4_000_000) continue;
+                            audio.hold(level, pulses * sampleUs);
+                            level ^= 1;
+                        }
+                        audio.level = level;
+                    }
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x19: {   // Generalised data: symbol tables + bit-packed stream
+                    const blockLen = read32bitLE(data, pos); pos += 4;
+                    const end = Math.min(data.length, pos + blockLen);
+                    if (end <= pos + 14) { pos = Math.max(pos, end); break; }
+                    const pause  = read16bitLE(data, pos);
+                    const TOTP   = read32bitLE(data, pos + 2);
+                    const NPP    = data[pos + 6];
+                    const ASP    = data[pos + 7] || 256;
+                    const TOTD   = read32bitLE(data, pos + 8);
+                    const NPD    = data[pos + 12];
+                    const ASD    = data[pos + 13] || 256;
+                    const symLen = (maxp) => 1 + 2 * maxp;
+                    const pilotTable = pos + 14;
+                    const pilotStream = pilotTable + symLen(NPP) * ASP;
+                    const dataTable = pilotStream + TOTP * 3;
+                    const dataStream = dataTable + symLen(NPD) * ASD;
+
+                    const playSymbol = (table, index, maxp) => {
+                        const off = table + index * symLen(maxp);
+                        if (off + 1 > end) return;
+                        const mode = data[off] & 3;
+                        if (mode === 2) audio.level = 0;
+                        else if (mode === 3) audio.level = 1;
+                        for (let k = 0; k < maxp; k++) {
+                            const o = off + 1 + 2 * k;
+                            if (o + 2 > end) break;
+                            const ticks = read16bitLE(data, o);
+                            if (!ticks) continue;   // unused pulse slot
+                            if (mode === 1) audio.hold(audio.level, us(ticks));
+                            else audio.pulse(us(ticks));
+                        }
+                    };
+
+                    for (let i = 0; i < TOTP; i++) {
+                        const o = pilotStream + i * 3;
+                        if (o + 3 > end) break;
+                        const reps = read16bitLE(data, o + 1);
+                        for (let r = 0; r < reps; r++) playSymbol(pilotTable, data[o], NPP);
+                    }
+
+                    const bitsPerSymbol = ASD > 1 ? Math.ceil(Math.log2(ASD)) : 1;
+                    let symbol = 0, filled = 0;
+                    for (let i = 0; i < TOTD * bitsPerSymbol; i++) {
+                        const o = dataStream + (i >> 3);
+                        if (o >= end) break;
+                        symbol = (symbol << 1) | ((data[o] >> (7 - (i & 7))) & 1);
+                        if (++filled === bitsPerSymbol) {
+                            playSymbol(dataTable, symbol, NPD);
+                            symbol = 0;
+                            filled = 0;
+                        }
+                    }
+                    pos = end;
+                    audio.silence(pause);
+                    break;
+                }
+
+                case 0x20: {   // Pause
+                    const ms = read16bitLE(data, pos); pos += 2;
+                    audio.silence(ms);
+                    break;
+                }
+
+                case 0x21:     // Group start (1-byte length + text)
+                case 0x30: {   // Text description
+                    const len = data[pos++];
+                    pos += len;
+                    break;
+                }
+
+                case 0x22:     // Group end (no payload)
+                    break;
+
+                case 0x27:     // Return from call sequence
+                    if (calls.length) pos = calls.pop();
+                    break;
+
+                case 0x23: {   // Jump (relative to the byte after the offset)
+                    const offset = read16bitLE(data, pos); pos += 2;
+                    pos += offset;
+                    if (pos < 0 || pos > data.length) { pos = data.length; }
+                    break;
+                }
+
+                case 0x24: {   // Loop start
+                    const count = read16bitLE(data, pos); pos += 2;
+                    loops.push({ start: pos, count });
+                    break;
+                }
+
+                case 0x25: {   // Loop end
+                    const loop = loops[loops.length - 1];
+                    if (loop && --loop.count > 0) pos = loop.start;
+                    else loops.pop();
+                    break;
+                }
+
+                case 0x26: {   // Call sequence: run the called block, then resume
+                    const offset = read16bitLE(data, pos); pos += 2;
+                    if (pos + offset >= 0 && pos + offset < data.length && calls.length < 4) {
+                        calls.push(pos);
+                        pos += offset;
+                    }
+                    break;
+                }
+
+                case 0x28: {   // Select block
+                    const len = read16bitLE(data, pos); pos += 2 + len;
+                    break;
+                }
+
+                case 0x2A:     // Stop if 48K (4-byte length + data)
+                case 0x31: {   // Message: 1 byte time + 1 byte length + text
+                    const skip = (id === 0x2A) ? read32bitLE(data, pos) + 4 : data[pos + 1] + 2;
+                    pos += skip;
+                    break;
+                }
+
+                case 0x2B: {   // Set signal level
+                    const len   = read32bitLE(data, pos); pos += 4;
+                    audio.hold(data[pos] & 1, 0);
+                    pos += len;
+                    break;
+                }
+
+                case 0x32:     // Archive info
+                case 0x33: {   // Hardware type: 1 count byte + 3 bytes per entry
+                    const len = read16bitLE(data, pos); pos += 2 + len;
+                    break;
+                }
+
+                case 0x34:     // Emulation info: 8 fixed bytes
+                    pos += 8;
+                    break;
+
+                case 0x35: {   // Custom info: 16-byte id + 4-byte length + data
+                    const len = read32bitLE(data, pos + 16); pos += 20 + len;
+                    break;
+                }
+
+                case 0x40: {   // Snapshot block: 4-byte length + data
+                    const len = read32bitLE(data, pos); pos += 4 + len;
+                    break;
+                }
+
+                case 0x5A:     // Glue
+                    pos += 9;
+                    break;
+
+                default:
+                    console.warn(`[TZX Parser] Bloc 0x${id.toString(16)} non gere : conversion arretee apres ${audio.total} echantillons`);
+                    pos = data.length;
+                    break;
+            }
+        }
+
+        if (audio.total === 0) return this._err("aucune donnee audio exploitable");
+        return audio.finish();
+    },
+
+    /**
+     * Bounds-checks a data block, emits it, and returns the next position.
+     * @param {Object}   audio - TzxAudioBuilder.
+     * @param {Uint8Array} data - File bytes.
+     * @param {number}   pos   - First data byte.
+     * @param {number}   len   - Data length.
+     * @param {Function} emit  - Callback emitting the block.
+     * @returns {number} Position after the block.
+     */
+    _pay(audio, data, pos, len, emit) {
+        if (pos + len > data.length) return data.length;
+        emit();
+        return pos + len;
+    },
+
+    /**
+     * Displays an alert with the given error message and returns false.
+     * @param {string} msg - Human-readable error description.
+     * @returns {false}
+     */
+    _err(msg) { alert(`[TZX/CDT Parser] Error: ${msg}`); return false; }
+};
+
+
+// ---------------------------------------------------------------------------
+// Tape file dispatcher
+// ---------------------------------------------------------------------------
+
+/**
+ * @namespace Tape_File_Parser
+ * @description Chooses the right parser from the file signature, so a WAV, CDT
+ * or TZX can be dropped on the same cassette input.
+ */
+const Tape_File_Parser = {
+
+    /** @type {string[]} Extensions accepted by the cassette input. */
+    validExtensions: ["wav", "cdt", "tzx"],
+
+    /**
+     * Parses a cassette image, whatever its container.
+     * @param {Uint8Array} data - Raw file bytes.
+     * @returns {Object|false} Tape_Sample_Manager, or false on error.
+     */
+    parseFile(data) {
+        if (bytesToString(data, 0, 4) === "RIFF") return WAV_Parser.parseFile(data);
+        if (bytesToString(data, 0, 7) === "ZXTape!") return TZX_Parser.parseFile(data);
+        alert("[Tape] Format non reconnu : WAV, CDT ou TZX attendu.");
+        return false;
+    }
+};
+
+
+// ---------------------------------------------------------------------------
 // Base64_Utils
 // ---------------------------------------------------------------------------
 
@@ -692,11 +1174,11 @@ const TapeController = {
 const Tape_Recorder = {
     /** @type {string} Drive identifier used in UI elements. */
     name:            "tape",
-    /** @type {string[]} Accepted file extensions. */
-    validExtensions: ["wav"],
-    /** @type {Function} Parser function — WAV_Parser.parseFile. */
-    parserFunc:      WAV_Parser.parseFile,
-    /** @type {boolean} Drive ready flag — false until a WAV file is loaded. */
+    /** @type {string[]} Accepted file extensions (WAV, CDT and TZX). */
+    validExtensions: ["wav", "cdt", "tzx"],
+    /** @type {Function} Parser function — WAV, CDT or TZX by signature. */
+    parserFunc:      Tape_File_Parser.parseFile,
+    /** @type {boolean} Drive ready flag — false until a tape file is loaded. */
     ready:           false,
     /** @type {Object|null} Archive wrapper for zip-enclosed WAV files. */
     archiveObj:      null,
@@ -977,6 +1459,7 @@ function resetTapeDisplay() {
         _origEjectTape();
         resetTapeDisplay();
     };
+})();
 
 /**
  * @namespace Tape_Sample_Manager
@@ -1056,7 +1539,6 @@ const Tape_Sample_Manager = {
 // ---------------------------------------------------------------------------
 // DOM bindings
 // ---------------------------------------------------------------------------
-})();
 
 
 (function () {

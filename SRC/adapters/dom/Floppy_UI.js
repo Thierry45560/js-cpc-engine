@@ -2,7 +2,7 @@
  * @file Floppy_UI.js
  * @module Floppy_UI
  *
- * DOM-facing floppy drive UI for the JS CPC emulator.
+ * DOM-facing floppy drive UI for the JS-CPC emulator.
  * Handles DSK image uploads, AMSDOS directory display, blank disk creation,
  * disk saving (download), and AutoRun target heuristics.
  *
@@ -51,7 +51,7 @@ function createBlankDSK() {
 
     const dskSig = 'MV - CPCEMU Disk-File\r\nDisk-Info\r\n';
     for (let i = 0; i < dskSig.length; i++) buf[i] = dskSig.charCodeAt(i);
-    const creator = 'JS CPC        ';
+    const creator = 'JS-CPC        ';
     for (let i = 0; i < creator.length; i++) buf[34 + i] = creator.charCodeAt(i);
     buf[48] = TRACKS;
     buf[49] = SIDES;
@@ -66,8 +66,8 @@ function createBlankDSK() {
         buf[to + 17] = 0;   // side number
         buf[to + 20] = 2;   // sector size code (2 = 512 bytes)
         buf[to + 21] = SECTORS;
-        buf[to + 22] = SECTORS;
-        buf[to + 23] = 0x4E; // gap length
+        buf[to + 22] = 0x4E; // GAP#3
+        buf[to + 23] = 0xE5; // filler byte
 
         for (let s = 0; s < SECTORS; s++) {
             const si = to + 24 + s * 8;
@@ -135,10 +135,28 @@ function mountBlankDSK(drive, filenameLbl, ejectId) {
 function downloadDisk(drive) {
     if (!drive.diskImage) return;
 
-    const dsk       = drive.diskImage;
-    const TRACKS    = dsk.numTracks;
-    const SIDES     = dsk.numSides;
-    const trackSize = 256 + (9 * 512);
+    const dsk    = drive.diskImage;
+    const TRACKS = dsk.numTracks;
+    const SIDES  = dsk.numSides;
+
+    // The size of a track block is not always 256 + 9 × 512: it depends
+    // on the sector count and their actual size (8, 9, 10 sectors,
+    // 512 or 1024 bytes, EDSK weak copies…). It is computed from the
+    // image and the largest one is kept, since the MV-CPCEMU format requires
+    // a uniform track size declared in the header.
+    let trackSize = 256;
+    for (let t = 0; t < TRACKS; t++) {
+        for (let s = 0; s < SIDES; s++) {
+            const track = dsk.trackData?.[t]?.[s];
+            if (!track) continue;
+            let block = 256;
+            for (const sec of track.sectors) {
+                for (const copy of sec.data) block += copy.length;
+            }
+            if (block > trackSize) trackSize = block;
+        }
+    }
+
     const totalSize = 256 + (TRACKS * SIDES * trackSize);
 
     const buf = new Uint8Array(totalSize);
@@ -153,19 +171,26 @@ function downloadDisk(drive) {
     let offset = 256;
     for (let t = 0; t < TRACKS; t++) {
         for (let s = 0; s < SIDES; s++) {
-            const track   = dsk.trackData[t][s];
+            const tOffset = offset;
+            // Always advance by one block, even for a missing or unformatted
+            // track: otherwise the following tracks were written in its place
+            // and the exported file was unreadable.
+            offset += trackSize;
+
+            const track = dsk.trackData?.[t]?.[s];
             if (!track) continue;
 
-            const tOffset = offset;
-            const tSig    = "Track-Info\r\n";
+            const tSig = "Track-Info\r\n";
             for (let i = 0; i < tSig.length; i++) buf[tOffset + i] = tSig.charCodeAt(i);
 
-            buf[tOffset + 16] = t;
-            buf[tOffset + 17] = s;
-            buf[tOffset + 20] = 2;
-            buf[tOffset + 21] = track.sectors.length;
-            buf[tOffset + 22] = 0x4E;
+            buf[tOffset + 16] = t;   // track
+            buf[tOffset + 17] = s;   // side
+            buf[tOffset + 20] = track.sectors[0]?.size ?? 2;  // N
+            buf[tOffset + 21] = track.sectors.length;         // sector count
+            buf[tOffset + 22] = 0x4E;                          // GAP#3
+            buf[tOffset + 23] = 0xE5;                          // filler byte
 
+            let dataOffset = tOffset + 256;
             track.sectors.forEach((sec, idx) => {
                 const si = tOffset + 24 + (idx * 8);
                 buf[si]     = sec.trackId;
@@ -174,10 +199,18 @@ function downloadDisk(drive) {
                 buf[si + 3] = sec.size;
                 buf[si + 4] = sec.st1;
                 buf[si + 5] = sec.st2;
-                dv.setUint16(si + 6, 512, true);
-                buf.set(sec.data[0], tOffset + 256 + (idx * 512));
+
+                // All copies of a weak sector are written consecutively;
+                // the declared length is their total, which the parser reads
+                // back as "N copies of the sector size".
+                let declared = 0;
+                for (const copy of sec.data) {
+                    buf.set(copy, dataOffset);
+                    dataOffset += copy.length;
+                    declared   += copy.length;
+                }
+                dv.setUint16(si + 6, declared, true);
             });
-            offset += trackSize;
         }
     }
 
@@ -203,6 +236,10 @@ function downloadDisk(drive) {
  * drive, refreshes the on-screen directory listing, and optionally triggers
  * AutoRun if the corresponding UI option is checked.
  *
+ * AutoRun only applies to drive A: a disk inserted in drive B is usually a
+ * data disk, and typing RUN for it would replace the program already running
+ * from drive A.
+ *
  * @param {File}   file      - File object selected via an <input type="file">.
  * @param {Object} drive     - Emulator drive descriptor.
  * @param {string} labelId   - DOM element ID displaying the disk file name.
@@ -215,13 +252,34 @@ function handleDiskUpload(file, drive, labelId, ejectId, displayId) {
 
     const reader = new FileReader();
     reader.onload = function (e) {
-        const data       = new Uint8Array(e.target.result);
+        let data = new Uint8Array(e.target.result);
+        let name = file.name;
+
+        // ZIP archive: mount the first disk image it contains.
+        if (data.length > 4 && data[0] === 0x50 && data[1] === 0x4B && typeof ZIP_Parser !== 'undefined') {
+            try {
+                const zip   = new ZIP_Parser(data);
+                const entry = zip.filelist.find(function (f) {
+                    return /\.(dsk|edsk)$/i.test(f.filename);
+                });
+                if (!entry) {
+                    alert((window.jscpcT || (s => s))('Aucune image DSK dans cette archive ZIP.'));
+                    return;
+                }
+                data = zip.extract(entry.filename);
+                name = entry.filename.split('/').pop();
+            } catch (err) {
+                alert(`[ZIP] ${err.message}`);
+                return;
+            }
+        }
+
         const parsedDisk = DSK_Parser.parseFile(data);
         if (!parsedDisk) return;
 
         drive.diskImage = parsedDisk;
         const lbl = document.querySelector(`#${labelId}`);
-        if (lbl) lbl.textContent = file.name;
+        if (lbl) lbl.textContent = name;
         const eject = document.querySelector(`#${ejectId}`);
         eject?.classList.remove('disabled-button');
         eject?.classList.add('button');
@@ -229,8 +287,9 @@ function handleDiskUpload(file, drive, labelId, ejectId, displayId) {
         const fileList = DSK_Parser.getDirectory(drive.diskImage);
         updateDiskDisplay(drive, displayId);
 
-        if (document.querySelector('#autorun-option')?.checked) {
-            const target = getAutoRunTarget(fileList, file.name);
+        if (drive === Floppy_Drive_A &&
+            document.querySelector('#autorun-option')?.checked) {
+            const target = getAutoRunTarget(fileList, name);
             if (target) {
                 console.log(`[Floppy] AutoRun → ${target}`);
                 setTimeout(function () {
@@ -322,6 +381,17 @@ function updateDiskDisplay(drive, containerId) {
  * @param {string}   dskFilename - File name of the loaded DSK (used for prefix matching).
  * @returns {string|null} Name of the file to auto-run, or null if undetermined.
  */
+/**
+ * Tells whether a name read from the AMSDOS catalogue looks like a real file
+ * name. Protected / CP/M disks contain stray bytes in the directory table,
+ * which produced commands such as RUN"+|5{yI.
+ * @param {string} name Name (main part or extension).
+ * @returns {boolean} True if the name is usable.
+ */
+function isPlausibleFileName(name) {
+    return /^[A-Z0-9(*+][A-Z0-9 .\-_()+!*]*$/.test(name || '');
+}
+
 function getAutoRunTarget(files, dskFilename) {
     if (!files || files.length === 0) return null;
 
@@ -345,18 +415,36 @@ function getAutoRunTarget(files, dskFilename) {
     if (exactBin)    return exactBin.name;
     const exactNoExt = list.find(f => f.name === dskBase && f.ext === '');
     if (exactNoExt)  return exactNoExt.name;
-    const prefBas    = list.find(f => f.name.startsWith(dskPrefix4) && f.ext === 'BAS');
+
+    // From here on the heuristics are generic: only entries whose name is
+    // actually usable are considered.
+    const usable = list.filter(f => f.name.length >= 2 &&
+        isPlausibleFileName(f.name) &&
+        (f.ext === '' || isPlausibleFileName(f.ext)));
+    if (usable.length === 0) return null;
+
+    const prefBas    = usable.find(f => f.name.startsWith(dskPrefix4) && f.ext === 'BAS');
     if (prefBas)     return prefBas.name;
-    const prefNoExt  = list.find(f => f.name.startsWith(dskPrefix4) && f.ext === '');
+    const prefNoExt  = usable.find(f => f.name.startsWith(dskPrefix4) && f.ext === '');
     if (prefNoExt)   return prefNoExt.name;
-    const prefBin    = list.find(f => f.name.startsWith(dskPrefix4) && f.ext === 'BIN');
+    const prefBin    = usable.find(f => f.name.startsWith(dskPrefix4) && f.ext === 'BIN');
     if (prefBin)     return prefBin.name;
 
-    const onlyBas = list.filter(f => f.ext === 'BAS');
+    const onlyBas = usable.filter(f => f.ext === 'BAS');
     if (onlyBas.length === 1) return onlyBas[0].name;
-    const onlyBin = list.filter(f => f.ext === 'BIN');
+    const onlyBin = usable.filter(f => f.ext === 'BIN');
     if (onlyBin.length === 1) return onlyBin[0].name;
-    if (list.length === 1)    return list[0].name;
+    if (usable.length === 1)  return usable[0].name;
+
+    // Last resort: same name ignoring punctuation (XOUT.DSK contains X-OUT.,
+    // with no extension). The extension takes priority over the name to avoid
+    // running X-OUT.82 instead of the main program.
+    const normBase  = dskBase.replace(/[^A-Z0-9]/g, '');
+    const normName  = f => f.name.replace(/[^A-Z0-9]/g, '');
+    for (const ext of ['BAS', 'BIN', '']) {
+        const hit = list.find(f => f.ext === ext && normName(f) === normBase);
+        if (hit) return hit.name;
+    }
 
     return null;
 }

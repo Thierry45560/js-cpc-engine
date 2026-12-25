@@ -1,19 +1,19 @@
 /**
  * @file        sample.js
- * @description Catalogue interactif JS CPC — Base de données des jeux,
- *              filtrage, tri, recherche, tooltips et lecture vidéo au survol.
+ * @description JS-CPC interactive catalogue — game database, filtering,
+ *              sorting, search, tooltips and hover video playback.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — L'Amstrad dans votre Navigateur
+ * @project     JS-CPC V2 — L'Amstrad dans votre navigateur
  */
 
 'use strict';
 
-/* ── Année dynamique du footer ──────────────────────────────── */
+/* ── Dynamic footer year ────────────────────────────────────── */
 document.getElementById('footer-year').textContent = new Date().getFullYear();
 
 /* ─────────────────────────────────────────────────────────────
-   REGISTRE DES VIGNETTES VIDÉO DISPONIBLES
-   Seuls les fichiers listés ici déclenchent un <video>.
+   REGISTRY OF AVAILABLE VIDEO THUMBNAILS
+   Only the files listed here trigger a <video>.
    ───────────────────────────────────────────────────────────── */
 var VIDEOS_EXISTANTES = [
     'BARBARIAN2.CPR', 'BATMANM.CPR',  'BEARS.CPR',    
@@ -39,7 +39,7 @@ var VIDEOS_EXISTANTES = [
 ];
 
 /* ─────────────────────────────────────────────────────────────
-   BASE DE DONNÉES — Jeux et Démos
+   DATABASE — Games and Demos
    type : "disc" | "snap" | "cart"
    cat  : "Action" | "Arcade" | "Platform" | "RPG" |
           "Puzzle" | "Sport" | "Demo" | "Strategie"
@@ -166,7 +166,7 @@ var GAMES = [
       desc:'Incarnez un guerrier galactique sur une planète hostile. Un run & gun réputé pour sa difficulté extrême et son excellente musique.' },
     { title:'Ghost Trick',       file:'GHOSTTRICK.CPR', type:'cart', cat:'Puzzle',    year:2023, icon:'fa-ghost',
       desc:'Une belle production homebrew de réflexion. Guidez judicieusement vos fantômes et utilisez le décor pour résoudre des énigmes tordues.' },
-    { title:'Ghosts \'n Goblins',file:'GNG.CPR',        type:'cart', cat:'Action',    year:1986, icon:'fa-skull',
+    { title:'Ghosts \'n Goblins (CPC+ / GX4000)', file:'GNG.CPR', type:'cart', cat:'Action', year:1986, icon:'fa-skull',
       desc:'La version cartouche du chef-d\'œuvre de Capcom. Affrontez morts-vivants et démons dans des niveaux à la difficulté légendaire.' },
     { title:'Hexavirus',         file:'HEXAVIRUS.CPR',  type:'cart', cat:'Puzzle',    year:2019, icon:'fa-virus',
       desc:'Un excellent jeu de stratégie récent. Conquérez une grille hexagonale en absorbant les couleurs adjacentes avant votre adversaire.' },
@@ -246,8 +246,8 @@ var GAMES = [
       desc:'Un jeu de stratégie tactique au tour par tour. Placez judicieusement vos unités sur le damier de combat pour exploiter les faiblesses de l\'adversaire.' },
     { title:'Tennis Cup 2',      file:'TENNISC2.CPR',   type:'cart', cat:'Sport',     year:1990, icon:'fa-table-tennis-paddle-ball',
       desc:'Une très bonne simulation sportive proposant une vue arrière dynamique (split screen en multijoueur). Un gameplay riche et de beaux graphismes.' },
-    { title:'The Enforcer',      file:'ENFORCER.CPR',   type:'cart', cat:'Action',    year:1990, icon:'fa-shield-halved',
-      desc:'Aux commandes de votre vaisseau surarmé, éradiquez la menace extraterrestre. Un shoot vertical très nerveux avec de nombreuses vagues d\'ennemis.' },
+    { title:'The Enforcer',      file:'ENFORCER.CPR',   type:'cart', cat:'Action',    year:1990, icon:'fa-shield-halved', lightgun:'Trojan',
+      desc:'Plongez dans le Chicago de 1932, en pleine prohibition : flinguez les gangsters qui surgissent aux fenêtres et dans les ruelles, sans toucher les civils. Un jeu de tir sur écran fixe façon Operation Wolf, jouable au pistolet optique Trojan comme au joystick.' },
     { title:'Tintin on the Moon',file:'TINTIN.CPR',     type:'cart', cat:'Action',    year:1990, icon:'fa-moon',
       desc:'Aidez Tintin à stopper les saboteurs en explorant l\'intérieur de la fusée spatiale, puis pilotez-la à l\'extérieur à travers des champs de météorites.' },
     { title:'Titanic Blinky',    file:'TITANICB.CPR',   type:'cart', cat:'Platform',  year:1990, icon:'fa-ship',
@@ -259,7 +259,7 @@ var GAMES = [
     { title:'Yie Ar Kung-Fu',    file:'YIEAR.CPR',      type:'cart', cat:'Action',    year:2020, icon:'fa-yin-yang',
       desc:'Le père de tous les jeux de combat, entièrement modernisé pour la gamme Plus. Affrontez des maîtres martiaux aux styles très variés.' },
 
-    // ── NOUVEAUX JEUX (import du set « Amstrad CPC ») ────────
+    // ── NEW GAMES (imported from the "Amstrad CPC" set) ───
     { title:"Sapiens", file:"SAPIENS.DSK", type:'disc', cat:"Action", year:1986, icon:"fa-seedling",
       desc:"Chassez, taillez le silex et protégez votre tribu dans une nature hostile. Une aventure préhistorique ambitieuse qui mélange exploration, survie et action." },
     { title:"L'Aigle d'Or", file:"AIGLEDOR.DSK", type:'disc', cat:"RPG", year:1984, icon:"fa-crow",
@@ -270,8 +270,6 @@ var GAMES = [
       desc:"La suite du platformer culte de Titus : toujours plus de niveaux, de coups de massue et de nourriture à récolter pour le plus gourmand des hommes préhistoriques." },
     { title:"Macadam Bumper", file:"MACADAM.DSK", type:'disc', cat:"Sport", year:1985, icon:"fa-table-tennis-paddle-ball",
       desc:"Un flipper complet avec éditeur de tables : placez vos bumpers, réglez la physique et visez le high score. Un incontournable signé ERE Informatique." },
-    { title:"Mandragore", file:"MANDRAG.DSK", type:'disc', cat:"RPG", year:1986, icon:"fa-hat-wizard",
-      desc:"Descendez dans un donjon en 3D et affrontez des créatures monstrueuses pour rapporter la mandragore. Un dungeon crawler français réputé pour son ambiance." },
     { title:"Billy II", file:"BILLY2.DSK", type:'disc', cat:"Platform", year:1987, icon:"fa-person-running",
       desc:"Billy reprend du service dans de nouveaux niveaux de plateforme déjantés. Coups de pied, objets et ennemis loufoques au programme de cette suite signée Loriciels." },
     { title:"Zombi", file:"ZOMBI.DSK", type:'disc', cat:"Action", year:1986, icon:"fa-biohazard",
@@ -321,7 +319,7 @@ var GAMES = [
     { title:"Turbo Esprit", file:"TESPRI.DSK", type:'disc', cat:"Sport", year:1986, icon:"fa-car",
       desc:"Pilotez une sportive dans une ville en 3D isométrique pour coincer des braqueurs. Un jeu de conduite-action d'une rare liberté." },
     { title:"Impossible Mission II", file:"IMIS2.DSK", type:'disc', cat:"Platform", year:1988, icon:"fa-user-secret",
-      desc:"Infiltréz-vous dans une forteresse high-tech, déjouez les robots et rassemblez les pièces du puzzle. Un mélange d'action et de réflexion redoutable." },
+      desc:"Infiltrez-vous dans une forteresse high-tech, déjouez les robots et rassemblez les pièces du puzzle. Un mélange d'action et de réflexion redoutable." },
     { title:"Manic Miner", file:"MANIC.DSK", type:'disc', cat:"Platform", year:1984, icon:"fa-gem",
       desc:"Guidez Miner Willy à travers des cavernes délirantes pour récolter les clés et atteindre la sortie. Le monument de la plateforme à l'anglaise." },
     { title:"Sabre Wulf", file:"SABRE.DSK", type:'disc', cat:"Platform", year:1985, icon:"fa-paw",
@@ -361,7 +359,7 @@ var GAMES = [
     { title:"Pyjamarama", file:"PYJAMA.DSK", type:'disc', cat:"Platform", year:1985, icon:"fa-bed",
       desc:"Wally doit se réveiller à temps pour aller travailler en explorant un monde onirique. Un classique du platformer isométrique." },
     { title:"Everyone's a Wally", file:"WALLY.DSK", type:'disc', cat:"Platform", year:1985, icon:"fa-people-group",
-      desc:"Cinq personnages, cinq métiers et un quartier à explorer : chacun a sa mission. Un jeu de plateforme original au esprit coopératif." },
+      desc:"Cinq personnages, cinq métiers et un quartier à explorer : chacun a sa mission. Un jeu de plateforme original à l'esprit coopératif." },
     { title:"Tau Ceti", file:"TAUCETI.DSK", type:'disc', cat:"Action", year:1986, icon:"fa-robot",
       desc:"Pilotez un tank et nettoyez une colonie spatiale infestée de robots. Un simulateur d'action en 3D filaire à l'ambiance unique." },
     { title:"Cauldron", file:"CAULDRON.DSK", type:'disc', cat:"Platform", year:1985, icon:"fa-hat-wizard",
@@ -459,7 +457,7 @@ var GAMES = [
     { title:"The Addams Family", file:"ADDAMS.DSK", type:'disc', cat:"Platform", year:1992, icon:"fa-spider",
       desc:"Incarnez Gomez et parcourez le manoir pour libérer la famille Addams. Un platformer fidèle au film, grand et varié." },
 
-    // ── CLASSIQUES COMPLÉMENTAIRES ──────────────────────────
+    // ── ADDITIONAL CLASSICS ────────────────────────────────
     { title:"Knight Lore", file:"KNIGHTLO.DSK", type:'disc', cat:"Platform", year:1984, icon:"fa-cube",
       desc:"Le chef-d'œuvre isométrique d'Ultimate : explorez un château maudit, collectez des objets et brisez la malédiction avant la pleine lune. Un jeu fondateur, copié partout." },
     { title:"R-Type", file:"RTYPE.DSK", type:'disc', cat:"Arcade", year:1987, icon:"fa-rocket",
@@ -467,7 +465,7 @@ var GAMES = [
     { title:"New Zealand Story", file:"NZSTORY.DSK", type:'disc', cat:"Platform", year:1989, icon:"fa-kiwi-bird",
       desc:"Tiki, un petit kiwi, part sauver sa compagne en chevauchant les ennemis à travers des niveaux colorés. Un platformer arcade pétillant et généreux." },
     { title:"Bubble Bobble 2", file:"BUBBLE2.DSK", type:'disc', cat:"Arcade", year:1988, icon:"fa-soap",
-      desc:"Bub et Bob reviennent pour de nouvelles aventures à bulles, avec des niveaux plus variés et toujours deux joueurs. La suite du classique de Taito." },
+      desc:"Bubble Bobble 2 est une version remaniée du classique de Taito : on y incarne le dragon bleu, avec des niveaux plus difficiles. Un hack non officiel signé Saturn-Soft." },
     { title:"Arkanoid 2: Revenge of Doh", file:"ARKAN2.DSK", type:'disc', cat:"Arcade", year:1988, icon:"fa-table-tennis-paddle-ball",
       desc:"Le retour du casse-briques culte : nouvelles briques, nouveaux bonus et le redoutable DOH. Plus rapide et plus retors que le premier." },
     { title:"Wonder Boy", file:"WONDER.DSK", type:'disc', cat:"Platform", year:1987, icon:"fa-person-running",
@@ -501,24 +499,119 @@ var GAMES = [
     { title:"Titan", file:"TITAN.DSK", type:'disc', cat:"Puzzle", year:1988, icon:"fa-circle-dot",
       desc:"Coincé dans une expérience, guidez un module pour faire rebondir une bille et détruire tous les blocs de chaque niveau. Un casse-briques original signé Titus." },
 
-    // ── SUITES ET SECONDS ÉPISODES ──────────────────────────
+    // ── SEQUELS AND SECOND EPISODES ────────────────────────
     { title:"Castle Master II: The Crypt", file:"CASTLE2.DSK", type:'disc', cat:"Action", year:1991, icon:"fa-chess-rook",
       desc:"La suite de Castle Master : descendez dans les cryptes du château, résolvez de nouvelles énigmes 3D et affrontez le seigneur des lieux. Un Freescape plus sombre et plus vaste." },
     { title:"Double Dragon 3: The Rosetta Stone", file:"DBDRAG3.DSK", type:'disc', cat:"Action", year:1991, icon:"fa-hand-fist",
       desc:"Billy et Jimmy embarquent pour un tour du monde afin de détruire la pierre de Rosette. Le troisième volet, plus dur, avec des boutiques pour acheter coups et armes." },
-    { title:"Boulder Dash 3", file:"BOULDER3.DSK", type:'disc', cat:"Puzzle", year:1985, icon:"fa-gem",
+    { title:"Boulder Dash 3", file:"BOULDER3.DSK", type:'disc', cat:"Puzzle", year:1986, icon:"fa-gem",
       desc:"Rockford repart sous terre pour de nouveaux tableaux à diamants, avec des ennemis et des mécanismes inédits. Le troisième volet du puzzle-action culte." },
     { title:"Football Manager 2", file:"FMAN2.DSK", type:'disc', cat:"Strategie", year:1988, icon:"fa-futbol",
       desc:"Prenez les rênes d'un club anglais : transferts, tactiques, finances et matchs en temps réel. Une suite plus riche que le premier volet." },
     { title:"Football Manager 3", file:"FMAN3.DSK", type:'disc', cat:"Strategie", year:1992, icon:"fa-futbol",
       desc:"La dernière version de la saga de gestion : championnats plus profonds, effectif détaillé et toujours les matchs en temps réel. Le plus complet des trois." },
 
-    // ── ANCIENNES DISQUETTES DU SITE ────────────────────────
+    // ── OLD DISKS FROM THE SITE ────────────────────────────
     { title:"Le 5e Axe", file:"5AXE.dsk", type:'disc', cat:"RPG", year:1986, icon:"fa-dungeon",
       desc:"Une aventure médiévale-fantastique signée Loriciels : explorez des lieux hostiles, dialoguez et résolvez les énigmes qui mènent au cinquième axe." },
     { title:"Sorcery", file:"SORCERY1.DSK", type:'disc', cat:"RPG", year:1984, icon:"fa-wand-sparkles",
       desc:"Le jeu d'aventure culte : incarnez un sorcier, explorez des mondes hostiles et délivrez vos confrères prisonniers. Le premier volet, dont Sorcery+ est la version enrichie." },
+
+    // ── MAGNUM LIGHTGUN GAMES ──────────────────────────────
+    { title:"Jungle Warfare", file:"JUNGLEW.DSK", type:'disc', cat:"Arcade", year:1989, icon:"fa-crosshairs", lightgun:'Magnum',
+      desc:"Un commando seul au cœur de la jungle : déplacez le viseur et abattez les soldats, les hélicoptères et les missiles qui surgissent à l'écran. Un clone d'Operation Wolf compatible pistolet optique Magnum, jouable aussi au joystick." },
+    { title:"Bronx Street Cop", file:"BRONXSC.DSK", type:'disc', cat:"Action", year:1989, icon:"fa-shield-halved", lightgun:'Magnum',
+      desc:"Fraîche recrue du Bronx, faites vos preuves au stand de tir puis nettoyez les rues : abattez les voyous sans toucher les passants ni les grands-mères. Un jeu de tir sur écran fixe compatible pistolet optique Magnum." },
+    { title:"American Turbo King", file:"TURBO.DSK", type:'disc', cat:"Arcade", year:1989, icon:"fa-car-side", lightgun:'Magnum',
+      desc:"Pilotez une voiture survitaminée sur six parcours d'obstacles en évitant la circulation, les bombes et les hélicoptères. Un jeu d'arcade compatible pistolet optique Magnum, à jouer aussi au joystick." },
+    { title:"F-16 Fighting Falcon", file:"F16FALC.DSK", type:'disc', cat:"Arcade", year:1989, icon:"fa-jet-fighter", lightgun:'Magnum',
+      desc:"Pilotez un F-16 au-dessus du désert, de la neige, des tropiques et de l'océan : abattez les avions, les chars et les hélicoptères ennemis. Cette édition compatible pistolet optique Magnum est aussi jouable au joystick." },
+
+    // ── PLAYABLE DEMOS (/demo/) ────────────────────────────
+    { title:"Batman Forever", file:"BATMAN.DSK", type:'demo', cat:"Demo", year:1994, icon:"fa-film", url:"/demo/BATMAN",
+      desc:"Le test ultime pour tout émulateur CPC : sprites colorés, défilement parallaxe et musique PSG endiablée. Lancez la démo Batman Forever en un clic dans votre navigateur." },
+    { title:"PhX (Condense)", file:"PHX.DSK", type:'demo', cat:"Demo", year:1997, icon:"fa-film", url:"/demo/PHX",
+      desc:"Considérée comme l'une des démos les plus exigeantes techniquement, PhX teste la précision des timings CRTC et CPU au cycle près. Lancez-la en un clic dans votre navigateur." },
 ];
+
+/* ── GENRES, PLAYERS AND FRENCH PUBLISHERS ─────────────────────
+   GAMES entries keep a base category; this table
+   refines genres that are too broad (Sport → Racing, RPG → Adventure,
+   Action/Arcade → Shoot'em up, Beat'em up, Strategy → Simulation),
+   and adds the player count as well as the French origin.
+   Key = entry file, unique in the base. */
+var GAME_META = {
+    // Racing
+    'OUTRUN.DSK':     { cat:'Course' }, 'SHANGON.DSK':   { cat:'Course' },
+    'CRAZYCAR.DSK':   { cat:'Course', fr:true }, 'CRAZYCARS2.CPR': { cat:'Course', fr:true },
+    'CRAZYC3.DSK':    { cat:'Course', fr:true }, 'TURBOCUP.DSK': { cat:'Course', fr:true },
+    'CARLOS.DSK':     { cat:'Course' }, 'ASPAR.DSK':      { cat:'Course' },
+    'WECLEM.DSK':     { cat:'Course' }, 'BUGGYBOY.SNA':   { cat:'Course' },
+    'STUNTCAR.DSK':   { cat:'Course' }, 'TURBO.DSK':      { cat:'Course' },
+    'CHASEHQ.SNA':    { cat:'Course' }, 'TESPRI.DSK':     { cat:'Course' },
+    'TRAILB.DSK':     { cat:'Course' }, 'BURNRUB.CPR':    { cat:'Course' },
+    'FAF1.DSK':       { cat:'Course' }, 'FAF2.CPR':       { cat:'Course' },
+    'LALD.SNA':       { cat:'Course' },
+
+    // Aventure
+    'ABBEY.CPR':      { cat:'Aventure' }, 'SORCERY.DSK':  { cat:'Aventure' },
+    'SORCERY1.DSK':   { cat:'Aventure' }, 'AIGLEDOR.DSK': { cat:'Aventure', fr:true },
+    'VERACRU.DSK':    { cat:'Aventure', fr:true }, '5AXE.dsk': { cat:'Aventure', fr:true },
+    'CRAFTON.DSK':    { cat:'Aventure', fr:true }, 'DUNDARA.DSK': { cat:'Aventure' },
+    'MERCENRY.DSK':   { cat:'Aventure' }, 'CASTLEM.DSK':  { cat:'Aventure' },
+    'CASTLE2.DSK':    { cat:'Aventure' }, 'GETDEXTR.DSK': { cat:'Aventure', fr:true },
+
+    // Shoot'em up
+    '1942.DSK':       { cat:'Shoot' }, '1943.SNA':       { cat:'Shoot' },
+    'SALAMAN.DSK':    { cat:'Shoot' }, 'NEMESIS.DSK':    { cat:'Shoot' },
+    'FSHARK.DSK':     { cat:'Shoot' }, 'SILKWORM.DSK':   { cat:'Shoot', players:2 },
+    'XENON.DSK':      { cat:'Shoot' }, 'SIDEARMS.DSK':   { cat:'Shoot' },
+    'XOUT.DSK':       { cat:'Shoot' }, 'ZYNAPS.DSK':     { cat:'Shoot' },
+    'RTYPE.DSK':      { cat:'Shoot' }, 'URIDIUM.DSK':    { cat:'Shoot' },
+    'HARRIER.DSK':    { cat:'Shoot' }, 'ASTROMAR.SNA':   { cat:'Shoot' },
+    'CYBERNOI.SNA':   { cat:'Shoot' }, 'CYBERN2.DSK':    { cat:'Shoot' },
+    'OPWOLF.DSK':     { cat:'Shoot' }, 'OPTHUND.CPR':    { cat:'Shoot' },
+    'MACH3.DSK':      { cat:'Shoot', fr:true }, 'TECLIPSE.DSK': { cat:'Shoot' },
+    'JUNGLEW.DSK':    { cat:'Shoot' }, 'ALCON2020.CPR':  { cat:'Shoot' },
+
+    // Beat'em up
+    'BARBARIAN.DSK':  { cat:'Beat' }, 'BARBARIAN2.CPR':  { cat:'Beat' },
+    'RENEGADE.DSK':   { cat:'Beat' }, 'RENEGAD1.DSK':    { cat:'Beat' },
+    'RENEGAD3.DSK':   { cat:'Beat' }, 'DBLDRAGN.DSK':    { cat:'Beat' },
+    'DBDRAG2.DSK':    { cat:'Beat' }, 'DBDRAG3.DSK':     { cat:'Beat' },
+    'DRAGNINJ.SNA':   { cat:'Beat' }, 'KUNGFU.CPR':      { cat:'Beat' },
+    'YIEAR.CPR':      { cat:'Beat' }, 'EXFIST.DSK':      { cat:'Beat' },
+    'IKPLUS.DSK':     { cat:'Beat' }, 'BRUCELEE.SNA':    { cat:'Beat' },
+    'BRONXSC.DSK':    { cat:'Beat' }, 'WSTREETS.CPR':    { cat:'Beat' },
+
+    // Simulation
+    'ELITE.DSK':      { cat:'Simulation' }, 'F16FALC.DSK': { cat:'Simulation' },
+    'SIMCITY.DSK':    { cat:'Simulation' }, 'CARRIER.DSK': { cat:'Simulation' },
+    'FMAN2.DSK':      { cat:'Simulation' }, 'FMAN3.DSK':   { cat:'Simulation' },
+    'TAUCETI.DSK':    { cat:'Simulation' },
+
+    // Additional two-player games
+    'GAUNTLET.DSK':   { players:2 }, 'BUBBLE.DSK': { players:2 },
+    'BUBBLE2.DSK':    { players:2 }, 'PANG.CPR':   { players:2 },
+    'PANGPLUS.CPR':   { players:2 },
+
+    // French publishers (Loriciels, Infogrames, ERE, Titus)
+    'BILLY2.DSK':     { fr:true },
+    'SAPIENS.DSK':    { fr:true }, 'SKWEEK.DSK':    { fr:true },
+    'TITAN.DSK':      { fr:true }, 'MACADAM.DSK':   { fr:true },
+    'PREHIST.DSK':    { fr:true }, 'PREHIST2.DSK':  { fr:true },
+    'TENNISC2.CPR':   { fr:true }
+};
+
+GAMES.forEach(function (g) {
+    var meta = GAME_META[g.file];
+    if (meta) { for (var k in meta) g[k] = meta[k]; }
+    if (g.type === 'demo') { g.players = 1; return; }
+    if (g.players === undefined) {
+        // Sports and fighting games are traditionally played by two.
+        g.players = (g.cat === 'Sport' || g.cat === 'Beat') ? 2 : 1;
+    }
+});
 
 
 function slugifyGame(str) {
@@ -529,10 +622,15 @@ function slugifyGame(str) {
 }
 
 (function assignGameSlugs() {
+    // Table injected by the generators (jeux-slugs.json): it is authoritative,
+    // because a title may change without the /jeux/<slug> sheet being renamed.
+    // Otherwise (page opened without injection), fall back to the title slug.
+    var injected = (typeof window !== 'undefined' && window.JSCPC_SLUGS) || {};
     var used = {};
     for (var i = 0; i < GAMES.length; i++) {
         var g = GAMES[i];
-        var slug = slugifyGame(g.title);
+        var file = Array.isArray(g.file) ? g.file.join(',') : g.file;
+        var slug = injected[g.type + ':' + file] || slugifyGame(g.title);
         if (used[slug]) {
             slug = slug + '-' + g.type;
         }
@@ -541,32 +639,59 @@ function slugifyGame(str) {
     }
 }());
 
-/* ── Tables de correspondance ───────────────────────────────── */
+/* ── Lookup tables ──────────────────────────────────────────── */
 var CAT_COLORS = {
-    'Action':    'var(--cat-action)',
-    'Arcade':    'var(--cat-arcade)',
-    'Platform':  'var(--cat-platform)',
-    'RPG':       'var(--cat-rpg)',
-    'Puzzle':    'var(--cat-puzzle)',
-    'Sport':     'var(--cat-sport)',
-    'Demo':      'var(--cat-demo)',
-    'Strategie': 'var(--cat-strat)'
+    'Action':     'var(--cat-action)',
+    'Arcade':     'var(--cat-arcade)',
+    'Course':     'var(--cat-course)',
+    'Aventure':   'var(--cat-aventure)',
+    'Shoot':      'var(--cat-shoot)',
+    'Beat':       'var(--cat-beat)',
+    'Platform':   'var(--cat-platform)',
+    'RPG':        'var(--cat-rpg)',
+    'Puzzle':     'var(--cat-puzzle)',
+    'Sport':      'var(--cat-sport)',
+    'Simulation': 'var(--cat-sim)',
+    'Demo':       'var(--cat-demo)',
+    'Strategie':  'var(--cat-strat)'
+};
+
+/* Displayed labels: identifiers stay stable for
+   translations (cat_<id> keys); only the labels are localised. */
+var CAT_LABELS = {
+    'Platform':  'Plateforme',
+    'Strategie': 'Stratégie',
+    'Shoot':     "Shoot'em up",
+    'Beat':      "Beat'em up",
+    'Demo':      'Démo'
+};
+
+var TAG_LABELS = {
+    fr:  'Jeux français',
+    one: '1 joueur',
+    two: '2 joueurs',
+    new: 'Nouveautés (2020+)'
 };
 
 var MEDIA = {
-    disc: { icon:'fa-compact-disc', label:'DSK', cls:'mb-disc' },
-    snap: { icon:'fa-floppy-disk',  label:'SNA', cls:'mb-snap' },
-    cart: { icon:'fa-gamepad',      label:'CPR', cls:'mb-cart' }
+    disc: { icon:'fa-compact-disc', label:'DSK',  cls:'mb-disc' },
+    snap: { icon:'fa-floppy-disk',  label:'SNA',  cls:'mb-snap' },
+    cart: { icon:'fa-gamepad',      label:'CPR',  cls:'mb-cart' },
+    demo: { icon:'fa-film',         label:'DÉMO', cls:'mb-cart' }
 };
 
-/* ── Version anglaise ───────────────────────────────────────────
-   Les pages /en/ injectent window.JSCPC_I18N (libellés) et
-   window.JSCPC_GAME_DESC (descriptions, clé type:fichier).
-   Sans ces objets, la page reste entièrement française. */
+/* ── English / Spanish version ──────────────────────────────────
+   The /en/ and /es/ pages inject window.JSCPC_I18N (labels) and
+   window.JSCPC_GAME_DESC (descriptions, type:file key).
+   Without these objects, the page stays entirely French. */
 var I18N = window.JSCPC_I18N || null;
 
 function t(key, fallback) {
     return (I18N && I18N[key]) || fallback;
+}
+
+function catLabel(cat) {
+    return t('cat_' + cat, CAT_LABELS[cat] || cat);
 }
 
 function gameDesc(g) {
@@ -575,11 +700,11 @@ function gameDesc(g) {
     return (map && map[g.type + ':' + f]) || g.desc;
 }
 
-/* ── État de l'interface ────────────────────────────────────── */
-var state = { cat:'all', media:'all', search:'', sort:'alpha' };
+/* ── UI state ──────────────────────────────────────────────── */
+var state = { cat:'all', media:'all', tag:'all', lightgun:false, search:'', sort:'alpha' };
 
 /* ─────────────────────────────────────────────────────────────
-   UTILITAIRE — Échappement HTML
+   UTILITY — HTML escaping
    ───────────────────────────────────────────────────────────── */
 function esc(s) {
     if (!s) return '';
@@ -591,19 +716,27 @@ function esc(s) {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   RENDU — Tags de filtres actifs
+   RENDER — Active filter tags
    ───────────────────────────────────────────────────────────── */
 function renderActiveTags() {
     var wrap = document.getElementById('active-tags');
     wrap.innerHTML = '';
     if (state.cat !== 'all') {
         wrap.innerHTML += '<span class="active-tag"><i class="fas fa-tag"></i> ' +
-            esc(state.cat === 'Strategie' ? t('strategie', 'Stratégie') : state.cat) + '</span>';
+            esc(catLabel(state.cat)) + '</span>';
     }
     if (state.media !== 'all') {
         var labels = { disc: t('disc', 'Disquette'), snap: t('snap', 'Snapshot'), cart: t('cart', 'Cartouche') };
         wrap.innerHTML += '<span class="active-tag"><i class="fas fa-compact-disc"></i> ' +
             (labels[state.media] || state.media) + '</span>';
+    }
+    if (state.tag !== 'all') {
+        wrap.innerHTML += '<span class="active-tag"><i class="fas fa-star"></i> ' +
+            esc(t('tag_' + state.tag, TAG_LABELS[state.tag] || state.tag)) + '</span>';
+    }
+    if (state.lightgun) {
+        wrap.innerHTML += '<span class="active-tag"><i class="fas fa-crosshairs"></i> ' +
+            esc(t('lightgun', 'Lightgun')) + '</span>';
     }
     if (state.search.trim()) {
         wrap.innerHTML += '<span class="active-tag"><i class="fas fa-magnifying-glass"></i> "' +
@@ -612,27 +745,35 @@ function renderActiveTags() {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   RENDU — Construction d'une carte de jeu
+   RENDER — Building a game card
    ───────────────────────────────────────────────────────────── */
 function buildCard(g, i) {
     var m           = MEDIA[g.type] || MEDIA.disc;
     var col         = CAT_COLORS[g.cat] || 'var(--primary)';
     var fileName    = Array.isArray(g.file) ? g.file.join(',') : g.file;
     var primaryFile = Array.isArray(g.file) ? g.file[0] : g.file;
-    // Chemin absolu : la page peut être servie depuis /en/
+    // Absolute path: the page may be served from /en/ or /es/
     var lang        = window.JSCPC_LANG || document.documentElement.lang || 'fr';
-    var url         = (lang === 'en' ? '/en/jeux/' : '/jeux/') + g.slug;
+    var prefix      = lang === 'en' ? '/en/jeux/' : (lang === 'es' ? '/es/jeux/' : '/jeux/');
+    /* Demos live on /demo/: their URL is carried by the entry. */
+    var url         = g.url ? g.url : prefix + g.slug;
     var hasVideo    = VIDEOS_EXISTANTES.indexOf(primaryFile) !== -1;
 
-    // Markup identique aux cartes pré-rendues par build-sample.js : vignette PNG,
-    // puis vidéo chargée et lue seulement au survol (data-src -> src).
+    // Markup identical to cards pre-rendered by build-sample.js: PNG thumbnail,
+    // then video loaded and played only on hover (data-src -> src).
     var thumbUrl = '/thumbnail/' + encodeURIComponent(primaryFile) + '.png';
-    var mediaHTML = '<img class="card-thumbnail" src="' + thumbUrl + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">';
+    var mediaHTML = g.thumb === false
+        ? ''
+        : '<img class="card-thumbnail" src="' + thumbUrl + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">';
     if (hasVideo) {
         var videoUrl = '/thumbnail/' + encodeURIComponent(primaryFile) + '.mp4';
         mediaHTML += '<video class="card-video" loop muted playsinline preload="none" ' +
                      'data-src="' + videoUrl + '" disablePictureInPicture controlslist="nodownload"></video>';
     }
+
+    var gunBadge = g.lightgun
+        ? '<span class="gun-badge" title="Compatible pistolet optique CPC"><i class="fas fa-crosshairs" aria-hidden="true"></i> Lightgun</span>'
+        : '';
 
     var a = document.createElement('a');
     a.className = 'game-card';
@@ -645,11 +786,12 @@ function buildCard(g, i) {
             mediaHTML +
             '<span class="card-idx">#' + String(i + 1).padStart(2, '0') + '</span>' +
             '<span class="media-badge ' + m.cls + '">' + m.label + '</span>' +
+            gunBadge +
         '</div>' +
         '<div class="card-body">' +
             '<div class="card-title">' + esc(g.title) + '</div>' +
             '<div class="card-meta">' +
-                '<span class="cat-tag">' + esc(g.cat) + '</span>' +
+                '<span class="cat-tag">' + esc(catLabel(g.cat)) + '</span>' +
                 '<span class="card-year">' + g.year + '</span>' +
             '</div>' +
         '</div>' +
@@ -659,13 +801,18 @@ function buildCard(g, i) {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   RENDU — Grille complète (filtre + tri)
+   RENDER — Full grid (filter + sort)
    ───────────────────────────────────────────────────────────── */
 function render() {
     var list = GAMES.slice();
 
     if (state.cat   !== 'all') list = list.filter(function (g) { return g.cat  === state.cat;   });
     if (state.media !== 'all') list = list.filter(function (g) { return g.type === state.media; });
+    if (state.tag === 'fr')    list = list.filter(function (g) { return !!g.fr; });
+    if (state.tag === 'one')   list = list.filter(function (g) { return g.players === 1; });
+    if (state.tag === 'two')   list = list.filter(function (g) { return g.players >= 2; });
+    if (state.tag === 'new')   list = list.filter(function (g) { return g.year >= 2020; });
+    if (state.lightgun)       list = list.filter(function (g) { return !!g.lightgun; });
     if (state.search.trim()) {
         var q = state.search.trim().toLowerCase();
         list = list.filter(function (g) {
@@ -702,15 +849,19 @@ function render() {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   RESET — Remise à zéro de tous les filtres
+   RESET — Reset all filters
    ───────────────────────────────────────────────────────────── */
 function resetFilters() {
-    state = { cat:'all', media:'all', search:'', sort:'alpha' };
+    state = { cat:'all', media:'all', tag:'all', lightgun:false, search:'', sort:'alpha' };
     document.getElementById('search-input').value = '';
     document.getElementById('sort-select').value  = 'alpha';
     document.querySelectorAll('.filter-pill').forEach(function (b) { b.classList.remove('active'); });
     document.querySelector('#filter-cat  [data-cat="all"]').classList.add('active');
     document.querySelector('#filter-media [data-media="all"]').classList.add('active');
+    var tagAll = document.querySelector('#filter-tags [data-tag="all"]');
+    if (tagAll) tagAll.classList.add('active');
+    var gunPill = document.querySelector('#filter-lightgun [data-gun="lightgun"]');
+    if (gunPill) { gunPill.classList.remove('active'); gunPill.setAttribute('aria-pressed', 'false'); }
     render();
 }
 
@@ -720,7 +871,7 @@ function resetFilters() {
 if (document.getElementById('games-grid')) {
 
     /* ─────────────────────────────────────────────────────────────
-       ÉVÉNEMENTS — Filtres catégorie
+       EVENTS — Category filters
        ───────────────────────────────────────────────────────────── */
     document.getElementById('filter-cat').addEventListener('click', function (e) {
         var btn = e.target.closest('.filter-pill');
@@ -731,7 +882,7 @@ if (document.getElementById('games-grid')) {
         render();
     });
 
-    /* ── Filtres média ───────────────────────────────────────────── */
+    /* ── Media filters ───────────────────────────────────────────── */
     document.getElementById('filter-media').addEventListener('click', function (e) {
         var btn = e.target.closest('.filter-pill');
         if (!btn) return;
@@ -740,6 +891,30 @@ if (document.getElementById('games-grid')) {
         state.media = btn.dataset.media;
         render();
     });
+
+    /* ── Selection filters: French, players, new releases ───────── */
+    var tagBar = document.getElementById('filter-tags');
+    if (tagBar) {
+        tagBar.addEventListener('click', function (e) {
+            var btn = e.target.closest('.filter-pill');
+            if (!btn) return;
+            document.querySelectorAll('#filter-tags .filter-pill').forEach(function (b) { b.classList.remove('active'); });
+            btn.classList.add('active');
+            state.tag = btn.dataset.tag;
+            render();
+        });
+    }
+
+    /* ── Peripheral filter: lightgun ─────────────────────────────── */
+    var gunPill = document.querySelector('#filter-lightgun [data-gun="lightgun"]');
+    if (gunPill) {
+        gunPill.addEventListener('click', function () {
+            state.lightgun = !state.lightgun;
+            this.classList.toggle('active', state.lightgun);
+            this.setAttribute('aria-pressed', state.lightgun ? 'true' : 'false');
+            render();
+        });
+    }
 
     /* ── Tri ─────────────────────────────────────────────────────── */
     document.getElementById('sort-select').addEventListener('change', function () {
@@ -755,7 +930,7 @@ if (document.getElementById('games-grid')) {
         _searchTimer = setTimeout(function () { state.search = v; render(); }, 180);
     });
 
-    /* ── Raccourcis clavier — "/" focus, "Escape" reset ──────────── */
+    /* ── Keyboard shortcuts — "/" focus, "Escape" reset ──────────── */
     document.addEventListener('keydown', function (e) {
         var inp = document.getElementById('search-input');
         if (e.key === '/' && document.activeElement !== inp) {
@@ -772,12 +947,12 @@ if (document.getElementById('games-grid')) {
     });
 
     /* ─────────────────────────────────────────────────────────────
-       TOOLTIP & VIDÉO — Survol de la grille
+       TOOLTIP & VIDEO — Hovering the grid
        ───────────────────────────────────────────────────────────── */
     var tooltip = document.getElementById('game-tooltip');
     var grid    = document.getElementById('games-grid');
 
-    /** Suit la souris pour positionner le tooltip. */
+    /** Follows the mouse to position the tooltip. */
     grid.addEventListener('mousemove', function (e) {
         if (!tooltip.classList.contains('visible')) return;
         var x  = e.clientX + 16;
@@ -802,7 +977,7 @@ if (document.getElementById('games-grid')) {
             tooltip.classList.add('visible');
         }
 
-        // 2. Vidéo : chargée puis lue au survol (les cartes pré-rendues portent data-src)
+        // 2. Video: loaded then played on hover (pre-rendered cards carry data-src)
         var video = card.querySelector('.card-video');
         if (video && !video.classList.contains('active')) {
             if (!video.getAttribute('src') && video.dataset.src) {
@@ -818,12 +993,12 @@ if (document.getElementById('games-grid')) {
     grid.addEventListener('mouseout', function (e) {
         var card = e.target.closest('.game-card');
         if (!card) return;
-        // Déplacement à l'intérieur de la même carte : on ne coupe rien
+        // Moving inside the same card: do not interrupt anything
         if (card.contains(e.relatedTarget)) return;
 
         tooltip.classList.remove('visible');
 
-        // Vidéo : on l'arrête et on remet la vignette PNG
+        // Video: stop it and restore the PNG thumbnail
         var video = card.querySelector('.card-video');
         if (video && video.classList.contains('active')) {
             video.pause();
@@ -832,7 +1007,7 @@ if (document.getElementById('games-grid')) {
         }
     });
 
-    /* ── Sécurité : retire les <video> dont la source MP4 est absente ── */
+    /* ── Safety: removes <video> elements whose MP4 source is missing ── */
     document.addEventListener('error', function (e) {
         if (e.target.tagName === 'SOURCE') {
             var video = e.target.parentNode;

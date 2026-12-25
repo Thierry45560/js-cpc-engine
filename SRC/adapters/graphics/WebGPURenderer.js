@@ -2,7 +2,7 @@
  * @file WebGPURenderer.js
  * @module WebGPURenderer
  *
- * WebGPU-accelerated renderer for the JS CPC emulator.
+ * WebGPU-accelerated renderer for the JS-CPC emulator.
  * Registered as a global on `window.WebGPURenderer`.
  *
  * The WGSL fragment shader implements five selectable filter modes via a

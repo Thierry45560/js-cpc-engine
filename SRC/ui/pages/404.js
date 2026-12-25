@@ -3,7 +3,7 @@
  * @description 404 error page: shows the wrong URL, runs a typewriter animation
  *              in the fake CPC screen and sets the footer year.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — Amstrad in your browser
+ * @project     JS-CPC V2 — Amstrad in your browser
  */
 
 'use strict';

@@ -104,21 +104,28 @@ const DSK_Parser = {
      *   Track descriptor, or `false` if the magic signature is missing.
      */
     parseTrack(data, isExtended, offset) {
-        if (bytesToString(data, offset, 12) !== "Track-Info\r\n") {
+        // Some "MV - CPCEMU" DSKs fill the header with spaces
+        // instead of CRLF ("Track-Info  "): only the magic word is compared.
+        if (bytesToString(data, offset, 10) !== "Track-Info") {
             return false;
         }
 
         const track = {};
-        if (isExtended) {
-            track.trackNumber = data[offset + 18];
-            track.sideNumber  = data[offset + 19];
-        } else {
-            track.sectorSize = data[offset + 20] & 7;
-        }
-        track.numSectors = data[offset + 22];
-        track.gap3Length = data[offset + 23];
+        // Track-Info of the CPCEMU format: +16 track, +17 side, +18 transfer
+        // rate, +19 recording mode, +20 sector size (N),
+        // +21 sector count, +22 GAP#3 length, +23 filler
+        // byte. The old offsets (+18/+19/+22/+23) shifted track,
+        // side, sector count and GAP#3 by one, which made EDSK
+        // images read back with a wrong track and GAP#3.
+        track.trackNumber = data[offset + 16];
+        track.sideNumber  = data[offset + 17];
+        if (!isExtended) track.sectorSize = data[offset + 20] & 7;
 
         const declaredSectors = data[offset + 21];
+        track.numSectors = declaredSectors;
+        track.gap3Length = data[offset + 22];
+        track.filler     = data[offset + 23];
+
         track.sectors = new Array(declaredSectors);
 
         let dataOffset = offset + (declaredSectors > 29 ? 512 : 256);
@@ -207,27 +214,41 @@ const DSK_Parser = {
     getDirectory(dsk) {
         if (!dsk || !dsk.trackData) return [];
 
-        const fileList = {};
-
         const formats = [
-            { trk: 0, min: 0xC1, max: 0xC9 },
-            { trk: 0, min: 0x41, max: 0x49 },
-            { trk: 0, min: 0x01, max: 0x09 },
+            { min: 0xC1, max: 0xC9 },
+            { min: 0x41, max: 0x49 },
+            { min: 0x01, max: 0x09 },
         ];
 
-        for (const fmt of formats) {
-            const track = (dsk.trackData[fmt.trk]) ? dsk.trackData[fmt.trk][0] : null;
-            if (!track) continue;
+        // A usable name: stray bytes on protected disks
+        // produced entries such as RUN"+|5{yI".
+        const isPlausibleName = (s) =>
+            /^[A-Z0-9(*+][A-Z0-9 .\-_()+!*&]*$/.test(s);
 
-            track.sectors.forEach(sector => {
-                if (sector.id >= fmt.min && sector.id <= fmt.max) {
+        /**
+         * Reads the directory of a track.
+         * @param {Object}  track  Track from trackData[t][0].
+         * @param {boolean} strict true to read only the four directory
+         *   sectors (C1–C4) and ignore the attribute bits: this is
+         *   required on disks whose catalogue is stored further out
+         *   and whose names carry bit 7.
+         * @returns {{fileList:Object, invalid:number}|null}
+         */
+        const scanTrack = (track, strict) => {
+            for (const fmt of formats) {
+                const max     = strict ? fmt.min + 3 : fmt.max;
+                const fileList = {};
+                let invalid = 0;
+
+                track.sectors.forEach(sector => {
+                    if (sector.id < fmt.min || sector.id > max) return;
                     const data = sector.data[0];
                     if (!data) return;
 
                     for (let i = 0; i < data.length; i += 32) {
                         const user = data[i];
                         if (user > 15) continue;
-                        if ((data[i + 10] & 0x80) !== 0) continue;
+                        if (!strict && (data[i + 10] & 0x80) !== 0) continue;
 
                         // DEL (0x7F) is used by some programs as "CATALOG art",
                         // which garbles the listing. Bit 7 is ignored, as on the
@@ -253,19 +274,44 @@ const DSK_Parser = {
                         const extent   = data[i + 12];
 
                         if (extent === 0 && name.trim().length > 0) {
+                            if (!isPlausibleName(name)) invalid++;
                             fileList[fullName] = {
                                 name: fullName,
                                 type: this.guessFileType(ext)
                             };
                         }
                     }
-                }
-            });
+                });
 
-            if (Object.keys(fileList).length > 0) break;
+                if (Object.keys(fileList).length > 0) return { fileList, invalid };
+            }
+            return null;
+        };
+
+        const trackOf = (t) => (dsk.trackData[t]) ? dsk.trackData[t][0] : null;
+        const hasPlausible = (fileList) =>
+            Object.keys(fileList).some(full => isPlausibleName(full.split(".")[0]));
+
+        // Track 0: historical behaviour as soon as it contains a credible
+        // name, even if other entries are noise (the files
+        // occupy sectors C5–C9, which getDirectory also scans).
+        const track0 = trackOf(0);
+        const legacy = track0 ? scanTrack(track0, false) : null;
+        if (legacy && hasPlausible(legacy.fileList)) return Object.values(legacy.fileList);
+
+        // Fallback: some images (unformatted tracks 0/1, bootable
+        // disks) store their AMSDOS directory further out. The first
+        // fully credible catalogue found is kept.
+        for (let t = 1; t < dsk.trackData.length; t++) {
+            const track = trackOf(t);
+            if (!track) continue;
+            const candidate = scanTrack(track, true);
+            if (candidate && candidate.invalid === 0) {
+                return Object.values(candidate.fileList);
+            }
         }
 
-        return Object.values(fileList);
+        return legacy ? Object.values(legacy.fileList) : [];
     },
 
     /**

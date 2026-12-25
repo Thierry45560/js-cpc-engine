@@ -81,7 +81,7 @@ function _decodeUtf8(bytes) {
     return out;
 }
 
-/** Constructeur ZIP_Parser - analyse l'index central de l'archive. */
+/** ZIP_Parser constructor - parses the archive central directory. */
 function ZIP_Parser(data) {
     this.filelist    = [];
     this.zipFiles    = {};

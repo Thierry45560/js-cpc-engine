@@ -15,7 +15,7 @@
  *   |  x  |  x  | ROM Manager  (A13=0)                |
  *   |  x  |  x  | Memory Mapper(A15=0, A14=0)         |
  *   |  x  |  x  | PPI 8255     (A11=0, A10=0, A9=0)  |
- *   |  x  |  x  | FDC 765      (A10=1, A8=0)          |
+ *   |  x  |  x  | FDC 765      (A15-A11=1, A10=0, A7=0)|
  *
  * All dependencies are injected via {@link IO_Manager.link} (wired in CPC_Bus.js).
  *
@@ -60,6 +60,7 @@ const IO_Manager = {
     _writeFdc         : null,
     /** @type {Function|null} */
     _writeInputExp    : null,
+    _writeLightgun    : null,
     /** @type {Function|null} */
     _clearIoWriteState: null,
 
@@ -89,6 +90,7 @@ const IO_Manager = {
         if (bus.writePpi)               this._writePpi          = bus.writePpi;
         if (bus.writeFdc)               this._writeFdc          = bus.writeFdc;
         if (bus.writeInputExp)          this._writeInputExp     = bus.writeInputExp;
+        if (bus.writeLightgun)          this._writeLightgun     = bus.writeLightgun;
         if (bus.clearIoWriteState)      this._clearIoWriteState = bus.clearIoWriteState;
     },
 
@@ -125,16 +127,23 @@ const IO_Manager = {
      * Clears `ioWriteState` on the CPU to signal completion.
      * @param {number} addr - 16-bit port address.
      * @param {number} data - 8-bit value to write.
+     * @param {boolean} [skipCrtc] - When true, the CRTC is not notified
+     *   (its write was already applied before the CRTC clock tick).
      */
-    triggerIO(addr, data) {
+    triggerIO(addr, data, skipCrtc = false) {
         this._clearIoWriteState();
-        this._writePrinter(addr, data);
-        this._writeCrtc(addr, data);
-        this._writePalette(addr, data);
-        this._writeRom(addr, data);
-        this._writeMemory(addr, data);
-        this._writePpi(addr, data);
-        this._writeFdc(addr, data);
-        this._writeInputExp(addr, data);
+        // Address/chip-select prefilter. Each guard mirrors the exact decode
+        // performed inside the peripheral's writePort(), so peripherals that
+        // share a port window are still notified in the original order.
+        if ((addr & 0x1000) === 0) this._writePrinter(addr, data);
+        if (!skipCrtc && (addr & 0x4200) === 0) this._writeCrtc(addr, data);
+        if ((addr & 0xC000) === 0x4000) this._writePalette(addr, data);
+        if ((addr & 0x2000) === 0) this._writeRom(addr, data);
+        if ((data & 0xC0) === 0xC0) this._writeMemory(addr, data);
+        if ((addr & 0x0800) === 0) this._writePpi(addr, data);
+        const fdcPort = addr & 0xFD81;
+        if (fdcPort === 0xF800 || fdcPort === 0xF801 || fdcPort === 0xF901) this._writeFdc(addr, data);
+        if ((addr & 0x1000) === 0) this._writeInputExp(addr, data);
+        this._writeLightgun(addr, data);
     }
 };

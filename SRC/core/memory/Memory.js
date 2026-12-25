@@ -104,6 +104,7 @@ const Memory_Manager = {
         this.Bank[3] = 49152;
         this.memoryBanks.fill(0);
         this.bankingRegister = 0;
+        if (typeof ROM_Manager !== 'undefined') ROM_Manager.refreshPageTables();
     },
 
     /**
@@ -141,6 +142,25 @@ const Memory_Manager = {
     },
 
     /**
+     * Byte offset of the 64 KB expansion bank selected by a banking byte.
+     *
+     * A CPC 6128 / 6128+ always owns a second 64 KB bank, selected as bank 0
+     * even when no expansion card is installed: it is the first 64 KB after the
+     * base one, hence `bank * 65536 + 65536` in both cases. Only the bank number
+     * differs (bits 5:3 of `value`, plus A10–A8 on a 4 MB card).
+     * Returning 0 without an expansion card made the 6128's extra bank alias
+     * the base 64 KB, so 128 KB demos (Batman, PhX) failed their RAM test.
+     *
+     * @param {number} value - Banking command byte.
+     * @param {number} port  - Port the byte was written to (extended 4 MB banking).
+     * @returns {number} Absolute byte offset within `ramData`.
+     */
+    expansionBase(value, port) {
+        const bank = this.ramExpansion ? this.expansionBank(value, port) : 0;
+        return bank * 65536 + 65536;
+    },
+
+    /**
      * Reconfigures the four Bank[] offsets according to a Gate Array banking byte.
      *
      * Modes (value & 7):
@@ -161,6 +181,17 @@ const Memory_Manager = {
     updateBanking(value, port = 0x7F00) {
         this.bankingRegister = value & 0xFF;
 
+        // Machine 64 Ko (sans extension) : la banque supplémentaire du 6128
+        // n'est pas accessible, le mappage reste linéaire.
+        if (this.ramSizeKB === 64) {
+            this.Bank[0] = 0;
+            this.Bank[1] = 16384;
+            this.Bank[2] = 32768;
+            this.Bank[3] = 49152;
+            if (typeof ROM_Manager !== 'undefined') ROM_Manager.refreshPageTables();
+            return;
+        }
+
         if (this.machineType !== 2 && this.machineType !== 4 && !this.ramExpansion) return;
 
         switch (value & 7) {
@@ -169,31 +200,32 @@ const Memory_Manager = {
                 this.Bank[2] = 32768;  this.Bank[3] = 49152;
                 break;
             case 1: {
-                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
+                const bankBase = this.expansionBase(value, port);
                 this.Bank[0] = 0;      this.Bank[1] = 16384;
                 this.Bank[2] = 32768;  this.Bank[3] = bankBase | 49152;
                 break;
             }
             case 2: {
-                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
+                const bankBase = this.expansionBase(value, port);
                 this.Bank[0] = bankBase;           this.Bank[1] = bankBase | 16384;
                 this.Bank[2] = bankBase | 32768;   this.Bank[3] = bankBase | 49152;
                 break;
             }
             case 3: {
-                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
+                const bankBase = this.expansionBase(value, port);
                 this.Bank[0] = 0;      this.Bank[1] = 49152;
                 this.Bank[2] = 32768;  this.Bank[3] = bankBase | 49152;
                 break;
             }
             default: {
-                const bankBase = this.ramExpansion ? this.expansionBank(value, port) * 65536 + 65536 : 0;
+                const bankBase = this.expansionBase(value, port);
                 this.Bank[0] = 0;
                 this.Bank[1] = bankBase | ((value & 3) << 14);
                 this.Bank[2] = 32768;
                 this.Bank[3] = 49152;
             }
         }
+        if (typeof ROM_Manager !== 'undefined') ROM_Manager.refreshPageTables();
     },
 
     /**
@@ -231,6 +263,8 @@ const Memory_Manager = {
  * {@link ROM_Manager.loadUpperRom} — this module has no knowledge of
  * the network or filesystem.
  */
+const ROM_FF_PAGE = new Uint8Array(16384).fill(0xFF);
+
 const ROM_Manager = {
 
     /** @type {Function|null} Notifies the Gate Array of a ROM config change. */
@@ -260,6 +294,7 @@ const ROM_Manager = {
         if (bus.updatePaletteRom)      this._updatePaletteRom  = bus.updatePaletteRom;
         if (bus.readAsic)              this._readAsic           = bus.readAsic;
         if (bus.writeAsic)             this._writeAsic          = bus.writeAsic;
+        this.refreshPageTables();
     },
 
     /**
@@ -305,11 +340,57 @@ const ROM_Manager = {
     configRegister  : 0,
 
     /**
+     * Cached page tables for the Z80 memory hot path.
+     * rdArr[p] / rdBase[p] describe how page p is read; wrArr[p] / wrBase[p]
+     * describe writes. A null array means the CPC+ ASIC callback is used.
+     * Rebuilt whenever banking, ROM enables or ROM selection changes.
+     * @type {(Uint8Array|null)[]}
+     */
+    rdArr: [null, null, null, null],
+    /** @type {Int32Array} */ rdBase: new Int32Array(4),
+    /** @type {(Uint8Array|null)[]} */
+    wrArr: [null, null, null, null],
+    /** @type {Int32Array} */ wrBase: new Int32Array(4),
+
+    /**
+     * Rebuilds the four-page read/write lookup tables from the current ROM
+     * enables, ROM selection, ASIC RAM flag and RAM banking offsets.
+     */
+    refreshPageTables() {
+        const ram  = Memory_Manager.ramData;
+        const bank = Memory_Manager.Bank;
+        const rdArr = this.rdArr, rdBase = this.rdBase;
+        const wrArr = this.wrArr, wrBase = this.wrBase;
+
+        for (let p = 0; p < 4; p++) {
+            rdArr[p] = ram; rdBase[p] = bank[p];
+            wrArr[p] = ram; wrBase[p] = bank[p];
+        }
+        // Lowest priority first so the order matches the old if-chain:
+        // ASIC RAM < lower ROM < upper ROM for reads.
+        if (this.asicRamEnabled) {
+            rdArr[1] = null; wrArr[1] = null;
+        }
+        if (this.lowerRomEnabled) {
+            const p = this.romMapping;
+            if (p >= 0 && p < 4) {
+                rdArr[p] = this.currentLowerRom || ROM_FF_PAGE;
+                rdBase[p] = 0;
+            }
+        }
+        if (this.upperRomEnabled) {
+            rdArr[3] = this.currentUpperRom || ROM_FF_PAGE;
+            rdBase[3] = 0;
+        }
+    },
+
+    /**
      * Loads the lower (OS) ROM image.
      * @param {Uint8Array} data - ROM binary contents.
      */
     loadLowerRom(data) {
         this.currentLowerRom = data;
+        this.refreshPageTables();
     },
 
     /**
@@ -324,6 +405,7 @@ const ROM_Manager = {
         // the 6128+ boot with no BASIC ROM.
         this.lowerRom.set(slot, data);
         this.upperRoms[slot & 31] = data;
+        this.refreshPageTables();
     },
 
     /**
@@ -344,8 +426,9 @@ const ROM_Manager = {
         this.lowerRomEnabled    = true;
         this.romMapping         = 0;
         this.asicRamEnabled     = false;
-        this.asicRomSelect      = 0;
+                this.asicRomSelect      = 0;
         this.configRegister     = 0;
+        this.refreshPageTables();
     },
 
     /**
@@ -377,6 +460,7 @@ const ROM_Manager = {
         } else {
             this.asicRamEnabled = false;
         }
+        this.refreshPageTables();
     },
 
     /**
@@ -389,6 +473,7 @@ const ROM_Manager = {
         this._updatePaletteRom(value & 3);
         this.upperRomEnabled = (value & 0x08) === 0;
         this.lowerRomEnabled = (value & 0x04) === 0;
+        this.refreshPageTables();
     },
 
     /**
@@ -413,6 +498,7 @@ const ROM_Manager = {
         } else {
             this.currentUpperRom = this.lowerRom.get(slot === 7 ? 7 : 0) || null;
         }
+        this.refreshPageTables();
     },
 
     /**
@@ -431,22 +517,11 @@ const ROM_Manager = {
      * @returns {number} 8-bit value.
      */
     readMemory(addr) {
-        const offset = addr & 0x3FFF;
-        const page   = (addr >>> 14) & 3;
-
-        if (this.upperRomEnabled && page === 3) {
-            return this.currentUpperRom ? this.currentUpperRom[offset] : 0xFF;
-        }
-
-        if (this.lowerRomEnabled && page === this.romMapping) {
-            return this.currentLowerRom ? this.currentLowerRom[offset] : 0xFF;
-        }
-
-        if (this.asicRamEnabled && page === 1) {
-            return this._readAsic(offset);
-        }
-
-        return Memory_Manager.readRam(page, offset);
+        const page = (addr >>> 14) & 3;
+        const arr  = this.rdArr[page];
+        const off  = addr & 0x3FFF;
+        if (arr !== null) return arr[this.rdBase[page] | off];
+        return this._readAsic(off);
     },
 
     /**
@@ -458,13 +533,10 @@ const ROM_Manager = {
      * @param {number} value - 8-bit value to write.
      */
     writeMemory(addr, value) {
-        const offset = addr & 0x3FFF;
-        const page   = (addr >>> 14) & 3;
-
-        if (this.asicRamEnabled && page === 1) {
-            this._writeAsic(offset, value);
-        } else {
-            Memory_Manager.writeRam(page, offset, value);
-        }
+        const page = (addr >>> 14) & 3;
+        const arr  = this.wrArr[page];
+        const off  = addr & 0x3FFF;
+        if (arr !== null) arr[this.wrBase[page] | off] = value;
+        else this._writeAsic(off, value);
     },
 };

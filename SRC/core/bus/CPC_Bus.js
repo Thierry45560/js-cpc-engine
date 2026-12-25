@@ -121,19 +121,14 @@ CRTC_Manager.link({
  */
 Palette_Colors.link({
     getMonitorPalette    : () => Config_Manager.monitorPalette,
-    getHsyncActive       : () => CRTC_Manager.hsyncActive,
-    getVsyncActive       : () => CRTC_Manager.vsyncActive,
-    getVcc               : () => CRTC_Manager.vcc,
-    getVlcCrtc           : () => CRTC_Manager.vlc_crtc,
-    getBorder            : () => CRTC_Manager.border,
-    getMaRow             : () => CRTC_Manager.maRow,
-    getVlc               : () => CRTC_Manager.vlc,
     getRamData           : () => Memory_Manager.ramData,
     getRamArrayRef       : () => Memory_Manager.ramData,
+    getCrtcRef           : () => CRTC_Manager,
+    getDsmRef            : () => Display_Sync_Manager,
+    getVhRef             : () => Video_Hardware,
+    getAsicRef           : () => ASIC_Manager,
     selectAsicRom        : (n)   => ROM_Manager.selectAsicRom(n),
     updateRomConfig      : (cfg) => ROM_Manager.updateRomConfig(cfg),
-    getAsicLocked        : () => ASIC_Manager.asicLocked,
-    getAsicPri           : () => ASIC_Manager.asicPri,
     getAsicIvr           : () => ASIC_Manager.asicIvr,
     feedAsicUnlock       : (val) => ASIC_Manager.feedAsicUnlock(val),
     triggerAsicDmaUpdate : ()    => ASIC_DMA_Controller.updateStatus(),
@@ -141,28 +136,15 @@ Palette_Colors.link({
     setDmaStatusControl  : (val) => { ASIC_DMA_Controller.statusControl = val; },
     setHwPalette         : (pen, val) => { Video_Hardware.hwPalette[pen] = val; },
     setRenderMode(mode) {
-        const vh = Video_Hardware;
-        switch (mode) {
-            case 0: vh.renderPixelFunc = vh.renderMode0.bind(vh); break;
-            case 1: vh.renderPixelFunc = vh.renderMode1.bind(vh); break;
-            case 2: vh.renderPixelFunc = vh.renderMode2.bind(vh); break;
-        }
+        Video_Hardware.renderMode = mode;
     },
-    renderBlank          : ()     => Video_Hardware.renderBlank(),
-    renderBorder         : ()     => Video_Hardware.renderBorder(),
-    renderPixelFunc      : (word) => Video_Hardware.renderPixelFunc(word),
-    skipRender           : ()     => Video_Hardware.skipRender(),
-    advancePixel() {
-        Video_Hardware.pixelIndex += 16;
-        Video_Hardware.spriteX = (Video_Hardware.spriteX + 16) & 1023;
-    },
-    getPixelIndex        : () => Video_Hardware.pixelIndex,
     syncPhase            : ()  => Display_Sync_Manager.syncPhase(),
     triggerVBlank        : ()  => Display_Sync_Manager.triggerVBlank(),
     adjustPLL            : ()  => Display_Sync_Manager.adjustPLL(),
-    getVblankCounter     : () => Display_Sync_Manager.vblankCounter,
-    getLineBufferOffset  : () => Display_Sync_Manager.lineBufferOffset,
-    getLineBufferLimit   : () => Display_Sync_Manager.lineBufferLimit,
+    // Light pen sampling is optional: pages without Lightgun.js skip it.
+    sampleLightgun       : (typeof CPC_LIGHTGUN !== "undefined")
+        ? (px, ma) => CPC_LIGHTGUN.sample(px, ma)
+        : null,
 });
 
 /**
@@ -261,6 +243,9 @@ IO_Manager.link({
     writePpi         : (addr, data) => PPI_8255.writePort(addr, data),
     writeFdc         : (addr, data) => Floppy_Controller_FDC.writePort(addr, data),
     writeInputExp    : (addr, data) => CPC_INPUT.inputExpansion.writePort(addr, data),
+    writeLightgun    : (addr, data) => {
+        if (typeof CPC_LIGHTGUN !== "undefined") CPC_LIGHTGUN.writePort(addr, data);
+    },
     clearIoWriteState: ()           => { CPU_Z80.ioWriteState = 0; },
 });
 
@@ -282,14 +267,10 @@ PriManager.link({
  * (R8[5:4], the "skew") for the character at which the display area starts.
  */
 Video_Hardware.link({
-    applyQueuedColor   : ()    => Palette_Colors.applyQueuedColor(),
-    getAsicPriBuffer   : ()    => PriManager.buffer,
-    getHccCounter      : ()    => CRTC_Manager.hcc_counter,
-    getCrtcHStart      : ()    => (CRTC_Manager.registers[8] >> 4) & 3,
-    getLineBufferOffset: ()    => Display_Sync_Manager.lineBufferOffset,
-    setLineBufferOffset: (v)   => { Display_Sync_Manager.lineBufferOffset = v; },
-    getCurrentLineY    : ()    => Display_Sync_Manager.currentLineY,
-    getTopBorderLine   : ()    => Display_Sync_Manager.topBorderLine,
+    getCrtcRef           : () => CRTC_Manager,
+    getDsmRef            : () => Display_Sync_Manager,
+    getAsicPriManagerRef : () => PriManager,
+    getPaletteRef        : () => Palette_Colors,
 });
 
 /**
@@ -302,7 +283,6 @@ Display_Sync_Manager.link({
     displayWidth : Video_Hardware.width,
     displayHeight: Video_Hardware.height,
     display      : ()    => Video_Hardware.display(),
-    setPixelIndex: (val) => { Video_Hardware.pixelIndex = val; },
     onFrame      : ()    => CPC_INPUT.keyboard.onFrame(),
     // Bounds of the active picture, used by play.html to crop the overscan.
     publishActiveRect: () => Video_Hardware.publishActiveRect(),
@@ -319,8 +299,13 @@ ASIC_Manager.link({
     writeColorLow     : (pen, val) => Palette_Colors.writeAsicColorLow(pen, val),
     writeColorHigh    : (pen, val) => Palette_Colors.writeAsicColorHigh(pen, val),
     setGaIntStatus    : (bits)     => { Palette_Colors.gaIntStatus |= bits; },
+    clearRasterInt    : ()         => {
+        Palette_Colors.gaIntStatus      &= 0x7F;
+        Palette_Colors.rasterIntPending  = false;
+        Palette_Colors.rasterIntDelay    = 0;
+    },
     getAsicRamEnabled : ()         => ROM_Manager.asicRamEnabled,
-    setAsicRamEnabled : (v)        => { ROM_Manager.asicRamEnabled = v; },
+    setAsicRamEnabled : (v)        => { ROM_Manager.asicRamEnabled = v; ROM_Manager.refreshPageTables(); },
     readMemory        : (addr)     => ROM_Manager.readMemory(addr),
     getDmaStatus      : ()         => ASIC_DMA_Controller.statusControl,
     setDmaStatus      : (v)        => { ASIC_DMA_Controller.statusControl = v; },
@@ -361,7 +346,15 @@ const Z80_Bus = {
     readIO:               (addr)      => IO_Manager.readIO(addr),
     executeTicks:         (n)         => Emulator_Core.executeTicks(n),
     getIntStatus:         ()          => Palette_Colors.gaIntStatus,
-    acknowledgeInterrupt: ()          => Palette_Colors.acknowledgeInterrupt()
+    acknowledgeInterrupt: ()          => Palette_Colors.acknowledgeInterrupt(),
+    // Direct manager references: Z80 binds to the real methods instead of
+    // adding an arrow-wrapper call on every memory access. `Emulator_Core`
+    // is deliberately NOT exposed here: this file is loaded before
+    // Emulator_Core.js, so the identifier would capture the no-op stub above
+    // instead of the real object and freeze the emulation loop.
+    mem:  ROM_Manager,
+    io:   IO_Manager,
+    ga:   Palette_Colors
 };
 
 /** @type {Z80_CPU} The emulated Z80 processor instance. */

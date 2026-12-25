@@ -32,6 +32,10 @@ const CPC_INPUT = (() => {
             this.modifiers = { shift: false, ctrl: false, alt: false, capsLock: false };
             /** Positions held per `event.code`; one key may drive several matrix points. */
             this._pressedPositions = new Map();
+            /** Optional matrix-transition observer: (line, bit, pressed) => void. */
+            this._inputObserver = null;
+            /** When true (during input replay), physical/gamepad/AutoType input is ignored. */
+            this._inputBlocked = false;
             this._autoType = null;
             this._onFrame = () => this._autoType?.onFrame();
             this._boundKeyDown = (event) => this.keydownEvent(event);
@@ -58,9 +62,20 @@ const CPC_INPUT = (() => {
          */
         setKeyState(line, bit, isPressed) {
             if (line < 0 || line > 9 || bit < 0 || bit > 7) return;
-            if (isPressed) this.matrix[line] &= ~(1 << bit);
-            else this.matrix[line] |= (1 << bit);
+            const mask = 1 << bit;
+            const wasPressed = (this.matrix[line] & mask) === 0;
+            if (isPressed) this.matrix[line] &= ~mask;
+            else this.matrix[line] |= mask;
+            if (wasPressed !== isPressed && this._inputObserver) {
+                this._inputObserver(line, bit, isPressed);
+            }
         }
+
+        /** Installs (or removes, with null) a matrix-transition observer. */
+        setInputObserver(fn) { this._inputObserver = fn || null; }
+
+        /** Locks/unlocks physical keyboard, gamepad and AutoType during replay. */
+        setInputBlocked(blocked) { this._inputBlocked = !!blocked; }
 
         /** Press one CPC matrix key (bit 0 means pressed). */
         pressKey(line, bit) { this.setKeyState(line, bit, true); }
@@ -77,6 +92,13 @@ const CPC_INPUT = (() => {
          */
         releaseAll() {
             this._autoType?.releaseCurrent();
+            for (let line = 0; line < 10; line++) {
+                const row = this.matrix[line];
+                if (row === 0xFF) continue;
+                for (let bit = 0; bit < 8; bit++) {
+                    if ((row & (1 << bit)) === 0) this.setKeyState(line, bit, false);
+                }
+            }
             this.matrix.fill(0xFF);
             for (const name of Object.keys(this.modifiers)) this.modifiers[name] = false;
             this._pressedPositions.clear();
@@ -107,6 +129,13 @@ const CPC_INPUT = (() => {
         /** Cancel queued text and release the whole keyboard immediately. */
         cancelAutotype() {
             this._autoType?.cancel();
+            for (let line = 0; line < 10; line++) {
+                const row = this.matrix[line];
+                if (row === 0xFF) continue;
+                for (let bit = 0; bit < 8; bit++) {
+                    if ((row & (1 << bit)) === 0) this.setKeyState(line, bit, false);
+                }
+            }
             this.matrix.fill(0xFF);
             for (const name of Object.keys(this.modifiers)) this.modifiers[name] = false;
             this._pressedPositions.clear();
@@ -116,7 +145,76 @@ const CPC_INPUT = (() => {
         isAutotyping() { return this._autoType?.isAutotyping() ?? false; }
 
         /** Called by the emulation loop once per frame. */
-        onFrame() { this._onFrame(); }
+        onFrame() {
+            if (this._inputBlocked) return;
+            this._pollGamepad();
+            this._onFrame();
+        }
+
+        /**
+         * Polls the browser Gamepad API and mirrors the first connected
+         * standard gamepad on the CPC joystick matrix (row 9, active-low):
+         * D-pad / left stick = directions, A/X = Fire 1, B/Y = Fire 2.
+         * Gamepad entries use synthetic codes in `_pressedPositions`, so they
+         * coexist with the keyboard joystick without releasing held keys.
+         *
+         * @returns {void}
+         */
+        _pollGamepad() {
+            if (this._inputBlocked) return;
+            if (typeof navigator === 'undefined' ||
+                typeof navigator.getGamepads !== 'function') return;
+
+            let pads = null;
+            try { pads = navigator.getGamepads(); } catch (e) { return; }
+
+            let pad = null;
+            if (pads) {
+                for (let i = 0; i < pads.length; i++) {
+                    if (pads[i] && pads[i].connected !== false) {
+                        pad = pads[i];
+                        break;
+                    }
+                }
+            }
+
+            const active = new Set();
+            if (pad && this._getJoystickEnabled()) {
+                const axes = pad.axes || [];
+                const ax = axes[0] || 0;
+                const ay = axes[1] || 0;
+                const pressed = (index) => {
+                    const button = pad.buttons && pad.buttons[index];
+                    return !!button && (button.pressed === true ||
+                        (typeof button.value === 'number' && button.value > 0.5));
+                };
+
+                if (ax <= -0.5 || pressed(14)) active.add('left');
+                if (ax >=  0.5 || pressed(15)) active.add('right');
+                if (ay <= -0.5 || pressed(12)) active.add('up');
+                if (ay >=  0.5 || pressed(13)) active.add('down');
+                if (pressed(0) || pressed(2)) active.add('fire1');
+                if (pressed(1) || pressed(3)) active.add('fire2');
+            }
+
+            const mapping = {
+                left:  [9, 2], up:    [9, 0], right: [9, 3], down:  [9, 1],
+                fire1: [9, 4], fire2: [9, 5]
+            };
+            for (const name of Object.keys(mapping)) {
+                const code = 'Gamepad:' + name;
+                const [line, bit] = mapping[name];
+                if (active.has(name)) {
+                    if (!this._pressedPositions.has(code)) {
+                        this._pressedPositions.set(code, [{ line, bit }]);
+                        this.pressKey(line, bit);
+                        this._updateModifiers();
+                    }
+                } else if (this._pressedPositions.has(code)) {
+                    this._releaseTrackedCode(code);
+                }
+            }
+        }
 
         init() {
             this.reset();
@@ -172,8 +270,9 @@ const CPC_INPUT = (() => {
          */
         readAYPort(line) {
             if (!Number.isInteger(line) || line < 0 || line > 9) return 0xFF;
-            // A firmware read opens the gate for the next injected character.
-            this._autoType?.noteFirmwareRead();
+            // A firmware read opens the gate for the next injected character;
+            // the row is passed so AutoType can wait for the one it needs.
+            this._autoType?.noteFirmwareRead(line);
             return this.matrix[line];
         }
 
@@ -185,7 +284,7 @@ const CPC_INPUT = (() => {
         readMatrixRow() {
             const row = this._getSelectedRow();
             if (!Number.isInteger(row) || row < 0 || row > 9) return 0xFF;
-            this._autoType?.noteFirmwareRead();
+            this._autoType?.noteFirmwareRead(row);
             return this.matrix[row];
         }
 
@@ -208,6 +307,7 @@ const CPC_INPUT = (() => {
         }
 
         keydownEvent(event) {
+            if (this._inputBlocked) return;
             // Focus is in a host input field: the matrix and `preventDefault`
             // are both left alone, so arrows and backspace keep working there.
             if (this._isHostInputFocused()) {
@@ -222,16 +322,26 @@ const CPC_INPUT = (() => {
             if (this._isAltGrKey(event) || this._altGrActive(event)) {
                 this._releaseAltGrCarriers();
             }
-            if (Keyboard.CRITICAL_CODES.has(event.code)) event.preventDefault();
-            if (this._pressedPositions.has(event.code)) return;
+            // Every key the CPC consumes must be neutralised in the host too:
+            // Firefox opens its quick-find bar on an unmodified printable key,
+            // and the auto-repeat of a held key then searches the page on every
+            // repeat (the frame rate collapses). Browser shortcuts (Ctrl/Alt/
+            // Meta) are left alone, so Ctrl+R, Ctrl+F, etc. keep working.
             const positions = this.translateEvent(event);
-            if (!positions || positions.length === 0) return;
+            const isCpcKey = !!positions && positions.length > 0;
+            const isHostShortcut = event.ctrlKey || event.altKey || event.metaKey;
+            if (Keyboard.CRITICAL_CODES.has(event.code) || (isCpcKey && !isHostShortcut)) {
+                event.preventDefault();
+            }
+            if (this._pressedPositions.has(event.code)) return;
+            if (!isCpcKey) return;
             this._pressedPositions.set(event.code, positions);
             for (const pos of positions) this.pressKey(pos.line, pos.bit);
             this._updateModifiers();
         }
 
         keyupEvent(event) {
+            if (this._inputBlocked) return;
             // The release is always processed, even when focus has moved to a
             // host input: a key pressed before that must come back up, otherwise
             // the firmware keeps it held. Only `preventDefault` depends on focus.
@@ -596,20 +706,31 @@ const createAutoType = (keyboard) => {
     // Pacing is guaranteed by the firmware gate below, not by frame duration.
     const PRESS_FRAMES = 1;
     const RELEASE_FRAMES = 1;
+    // Upper bound for waiting until the row is read: a program that never
+    // reads the key row must not block the queue indefinitely.
+    const MAX_PRESS_WAIT = 25;
 
     const queue = [];
     let phase = 'IDLE';
     let currentKey = null;
     let pressFramesLeft = 0;
     let releaseFramesLeft = 0;
+    let pressWaitFrames = 0;
     let pressedByAutoType = [];
 
     // Firmware gate: counts the real matrix reads (`readAYPort()` calls, i.e.
     // reads of PSG register 14) and only allows a keystroke once the firmware has
     // been observed. Queued text stays intact until the program listens.
     let firmwareReads = 0;
+    // Per-row counters: a keystroke is only released once the firmware has read
+    // THE ROW THAT HOLDS THE KEY. Counting any read was not enough: the CPC
+    // scans the ten rows one after another, so a read of another row satisfied
+    // the gate while the key had never been sampled. The last character of an
+    // auto-run (ENTER) was the most exposed and was regularly swallowed,
+    // leaving `RUN"GAME` unvalidated until the user pressed ENTER.
+    const rowReads = new Array(10).fill(0);
     let readsAtLastKeystroke = 0;
-    let readsAtPress = 0;
+    let rowReadsAtPress = 0;
     let readsAtRelease = 0;
 
     /** Has the firmware read the keyboard since the previous keystroke? */
@@ -635,6 +756,7 @@ const createAutoType = (keyboard) => {
         releaseCurrent();
         pressFramesLeft = 0;
         releaseFramesLeft = 0;
+        pressWaitFrames = 0;
         phase = 'IDLE';
     }
 
@@ -661,7 +783,8 @@ const createAutoType = (keyboard) => {
         if (currentKey.shift) pressPosition(2, 5);
         if (currentKey.ctrl) pressPosition(2, 7);
         pressFramesLeft = PRESS_FRAMES;
-        readsAtPress = firmwareReads;
+        pressWaitFrames = 0;
+        rowReadsAtPress = rowReads[currentKey.line];
         phase = 'PRESS';
     }
 
@@ -674,10 +797,11 @@ const createAutoType = (keyboard) => {
 
         if (phase === 'PRESS') {
             // Both conditions must hold: the minimum time elapsed AND the press
-            // seen by the firmware.
-            const firmwareHasSeenPress = firmwareReads > readsAtPress;
-            if (pressFramesLeft > 1 || !firmwareHasSeenPress) {
+            // seen by the firmware on the row that actually carries the key.
+            const firmwareHasSeenPress = rowReads[currentKey.line] > rowReadsAtPress;
+            if (pressFramesLeft > 1 || (!firmwareHasSeenPress && pressWaitFrames < MAX_PRESS_WAIT)) {
                 if (pressFramesLeft > 1) pressFramesLeft--;
+                pressWaitFrames++;
                 return;
             }
             releaseCurrent();
@@ -729,6 +853,7 @@ const createAutoType = (keyboard) => {
         releaseCurrent();
         pressFramesLeft = 0;
         releaseFramesLeft = 0;
+        pressWaitFrames = 0;
         phase = 'IDLE';
         keyboard.matrix.fill(0xFF);
         for (const name of Object.keys(keyboard.modifiers)) keyboard.modifiers[name] = false;
@@ -737,6 +862,44 @@ const createAutoType = (keyboard) => {
 
     function isAutotyping() {
         return queue.length > 0 || phase !== 'IDLE';
+    }
+
+    const copyKey = (k) => (k ? { line: k.line, bit: k.bit, shift: !!k.shift, ctrl: !!k.ctrl } : null);
+
+    /** State of the injection machine, for host state files (cpc-pilote --cpc). */
+    function getState() {
+        return {
+            queue: queue.map(copyKey),
+            phase,
+            currentKey: copyKey(currentKey),
+            pressFramesLeft,
+            releaseFramesLeft,
+            pressWaitFrames,
+            pressedByAutoType: pressedByAutoType.map((p) => ({ line: p.line, bit: p.bit })),
+            firmwareReads,
+            rowReads: rowReads.slice(),
+            readsAtLastKeystroke,
+            rowReadsAtPress,
+            readsAtRelease,
+        };
+    }
+
+    /** Restores an injection state previously returned by getState(). */
+    function setState(state) {
+        if (!state) return;
+        queue.length = 0;
+        for (const k of state.queue || []) queue.push(Object.freeze(copyKey(k)));
+        phase = state.phase || 'IDLE';
+        currentKey = state.currentKey ? Object.freeze(copyKey(state.currentKey)) : null;
+        pressFramesLeft = state.pressFramesLeft || 0;
+        releaseFramesLeft = state.releaseFramesLeft || 0;
+        pressWaitFrames = state.pressWaitFrames || 0;
+        pressedByAutoType = (state.pressedByAutoType || []).map((p) => ({ line: p.line, bit: p.bit }));
+        firmwareReads = state.firmwareReads || 0;
+        for (let i = 0; i < rowReads.length; i++) rowReads[i] = (state.rowReads && state.rowReads[i]) || 0;
+        readsAtLastKeystroke = state.readsAtLastKeystroke || 0;
+        rowReadsAtPress = state.rowReadsAtPress || 0;
+        readsAtRelease = state.readsAtRelease || 0;
     }
 
     return {
@@ -749,8 +912,13 @@ const createAutoType = (keyboard) => {
         cancel,
         suspend,
         // Records a real matrix read by the firmware: this opens the gate.
-        noteFirmwareRead() { firmwareReads++; },
+        noteFirmwareRead(line) {
+            firmwareReads++;
+            if (Number.isInteger(line) && line >= 0 && line <= 9) rowReads[line]++;
+        },
         isAutotyping,
+        getState,
+        setState,
         PRESS_FRAMES,
         RELEASE_FRAMES,
         get queue() { return queue; },
@@ -777,10 +945,14 @@ const createAutoType = (keyboard) => {
         cancelAutotype() { return this._engine.cancel(); }
         /** Releases the current keystroke, keeping the pending text. */
         releaseCurrent() { return this._engine.suspend(); }
-        /** Records a matrix read by the firmware. */
-        noteFirmwareRead() { return this._engine.noteFirmwareRead(); }
+        /** Records a matrix read by the firmware (row 0-9, when known). */
+        noteFirmwareRead(line) { return this._engine.noteFirmwareRead(line); }
         cancel() { return this.cancelAutotype(); }
         isAutotyping() { return this._engine.isAutotyping(); }
+        /** State of the injection machine (queue, phase, counters). */
+        getState() { return this._engine.getState(); }
+        /** Restores an injection state returned by getState(). */
+        setState(state) { return this._engine.setState(state); }
 
         // Aliases kept for existing callers.
         autotype(text) { return this.typeString(text); }
@@ -806,6 +978,251 @@ const createAutoType = (keyboard) => {
         detectLayoutFromNavigatorLanguage,
     });
 })();
+
+/**
+ * Input_Replay — records keyboard/joystick matrix transitions with T-state
+ * timestamps and replays them at the same emulated timing.
+ *
+ * Recording hooks the single keyboard matrix write point, so physical keys,
+ * the keyboard-mapped joystick, gamepad input and AutoType are all captured
+ * as raw matrix transitions. Replay restores a v3 SNA snapshot of the starting
+ * state, then applies the transitions from Emulator_Core's instruction loop
+ * before each instruction whose T-state reaches their timestamp.
+ */
+const Input_Replay = {
+    state: 'idle', // 'idle' | 'recording' | 'replaying'
+    events: [],
+    initialMatrix: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    snapshot: null,
+    duration: 0,
+    startT: 0,
+    onStatus: null,
+
+    _lastT: 0,
+    _next: 0,
+    _replayStartT: 0,
+
+    _notify(message) {
+        if (typeof this.onStatus === 'function') {
+            try { this.onStatus(message, this.state); } catch (e) { /* UI detached */ }
+        }
+    },
+
+    /** Whether a recording is available for replay. */
+    get hasRecording() {
+        return this.events.length > 0 || this.snapshot !== null;
+    },
+
+    /** Duration of the last recording, in emulated seconds. */
+    get durationSeconds() { return this.duration / 1000000; },
+
+    /** Starts recording input transitions from the current machine state. */
+    startRecording() {
+        if (this.state === 'replaying') this.stopReplay();
+        if (this.state === 'recording') return;
+        const kb = CPC_INPUT.keyboard;
+        this.events = [];
+        this.initialMatrix = Array.from(kb.getMatrix());
+        this.snapshot = null;
+        this.duration = 0;
+        this.startT = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
+        this._lastT = 0;
+        try {
+            if (typeof SNA_Parser !== 'undefined' && SNA_Parser && typeof SNA_Parser.saveFile === 'function') {
+                this.snapshot = SNA_Parser.saveFile({ version: 3 });
+            }
+        } catch (e) {
+            console.warn('[Input_Replay] snapshot de départ indisponible : ' + (e && e.message));
+        }
+        kb.setInputBlocked(false);
+        kb.setInputObserver((line, bit, pressed) => {
+            if (this.state !== 'recording') return;
+            const now = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
+            let dt = now - this.startT;
+            if (dt < 0) dt = this._lastT; // reset during capture: freeze the timeline
+            if (dt < this._lastT) dt = this._lastT;
+            this._lastT = dt;
+            this.events.push([dt, line, bit, pressed ? 1 : 0]);
+        });
+        this.state = 'recording';
+        this._notify('Enregistrement des entrées…');
+    },
+
+    /** Stops recording and keeps the sequence for replay/export. */
+    stopRecording() {
+        if (this.state !== 'recording') return;
+        CPC_INPUT.keyboard.setInputObserver(null);
+        const now = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
+        this.duration = Math.max(this._lastT, Math.max(0, now - this.startT));
+        this.state = 'idle';
+        this._notify(`Enregistré : ${(this.duration / 1000000).toFixed(2)} s, ${this.events.length} entrée(s)`);
+    },
+
+    /** Toggles recording on/off. */
+    toggleRecording() {
+        if (this.state === 'recording') this.stopRecording();
+        else this.startRecording();
+    },
+
+    /** Restores the starting snapshot and replays the recorded input sequence. */
+    replay() {
+        if (!this.hasRecording) {
+            this._notify('Aucun enregistrement à rejouer');
+            return false;
+        }
+        if (this.state === 'recording') this.stopRecording();
+        if (this.state === 'replaying') this.stopReplay();
+        const kb = CPC_INPUT.keyboard;
+        kb.setInputObserver(null);
+
+        if (this.snapshot) {
+            try {
+                SNA_Parser.parseFile(new Uint8Array(this.snapshot));
+            } catch (e) {
+                this._notify('Replay impossible : ' + (e && e.message));
+                return false;
+            }
+            if (typeof Emulator_Core !== 'undefined') Emulator_Core.tStates = this.startT;
+        }
+
+        kb.cancelAutotype();
+        kb.releaseAll();
+        kb.setInputBlocked(true);
+        kb.matrix.set(this.initialMatrix);
+        for (const name of Object.keys(kb.modifiers)) kb.modifiers[name] = false;
+
+        this._replayStartT = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
+        this._next = 0;
+        this.state = 'replaying';
+        window.JSCPC_REPLAY_TICK = () => this._tick();
+        this._notify('Relecture…');
+
+        if (typeof Emulator_Core !== 'undefined' && Emulator_Core.isPaused &&
+            typeof Emulator_Core.resumeEmulator === 'function') {
+            Emulator_Core.resumeEmulator();
+        }
+        if (this.events.length === 0) this._finishReplay();
+        return true;
+    },
+
+    /** Called before each instruction while replay is active. */
+    _tick() {
+        if (this.state !== 'replaying') return;
+        const now = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
+        const elapsed = Math.max(0, now - this._replayStartT);
+        const kb = CPC_INPUT.keyboard;
+        const evs = this.events;
+        while (this._next < evs.length && evs[this._next][0] <= elapsed) {
+            const ev = evs[this._next++];
+            kb.setKeyState(ev[1], ev[2], ev[3] === 1);
+        }
+        if (this._next >= evs.length) this._finishReplay();
+    },
+
+    /** Stops a replay in progress and releases the matrix. */
+    stopReplay() {
+        if (this.state !== 'replaying') return;
+        window.JSCPC_REPLAY_TICK = null;
+        const kb = CPC_INPUT.keyboard;
+        kb.setInputBlocked(false);
+        kb.releaseAll();
+        this.state = 'idle';
+        this._notify('Replay arrêté');
+    },
+
+    /** Stops recording or replay. */
+    stop() {
+        if (this.state === 'recording') this.stopRecording();
+        else if (this.state === 'replaying') this.stopReplay();
+    },
+
+    _finishReplay() {
+        if (this.state !== 'replaying') return;
+        window.JSCPC_REPLAY_TICK = null;
+        CPC_INPUT.keyboard.setInputBlocked(false);
+        this.state = 'idle';
+        this._notify('Replay terminé');
+    },
+
+    /** Serialises the recording (including starting snapshot) as a JSON object. */
+    serialize() {
+        let snapshot = null;
+        if (this.snapshot) {
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < this.snapshot.length; i += chunk) {
+                bin += String.fromCharCode.apply(null, this.snapshot.subarray(i, i + chunk));
+            }
+            snapshot = btoa(bin);
+        }
+        return {
+            format: 'js-cpc-replay',
+            version: 1,
+            createdAt: new Date().toISOString(),
+            machineType: (typeof Machine_Type !== 'undefined') ? Machine_Type : null,
+            duration: this.duration,
+            startT: this.startT,
+            initialMatrix: Array.from(this.initialMatrix),
+            events: this.events.map((e) => [e[0], e[1], e[2], e[3]]),
+            snapshot,
+        };
+    },
+
+    /** Loads a serialized replay object; returns true on success. */
+    load(data) {
+        if (!data || data.format !== 'js-cpc-replay' || !Array.isArray(data.events)) return false;
+        const events = [];
+        for (const e of data.events) {
+            if (!Array.isArray(e) || e.length < 4) continue;
+            const dt = Math.max(0, Math.round(Number(e[0]) || 0));
+            const line = Number(e[1]);
+            const bit = Number(e[2]);
+            if (!Number.isInteger(line) || line < 0 || line > 9) continue;
+            if (!Number.isInteger(bit) || bit < 0 || bit > 7) continue;
+            events.push([dt, line, bit, e[3] ? 1 : 0]);
+        }
+        events.sort((a, b) => a[0] - b[0]);
+        let snapshot = null;
+        if (typeof data.snapshot === 'string' && data.snapshot.length > 0) {
+            try {
+                const bin = atob(data.snapshot);
+                snapshot = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) snapshot[i] = bin.charCodeAt(i);
+            } catch (e) { snapshot = null; }
+        }
+        const matrix = Array.isArray(data.initialMatrix) && data.initialMatrix.length === 10
+            ? data.initialMatrix.map((v) => v & 0xFF)
+            : [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        if (this.state === 'recording') this.stopRecording();
+        if (this.state === 'replaying') this.stopReplay();
+        this.events = events;
+        this.snapshot = snapshot;
+        this.initialMatrix = matrix;
+        this.duration = Math.max(0, Number(data.duration) || (events.length ? events[events.length - 1][0] : 0));
+        this.startT = Number(data.startT) || 0;
+        this._notify(`Replay chargé : ${(this.duration / 1000000).toFixed(2)} s, ${events.length} entrée(s)`);
+        return true;
+    },
+
+    /** Downloads the current recording as a .json replay file. */
+    download() {
+        if (!this.hasRecording) {
+            this._notify('Aucun enregistrement à sauvegarder');
+            return false;
+        }
+        const blob = new Blob([JSON.stringify(this.serialize())], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'js-cpc-replay-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        this._notify('Replay sauvegardé');
+        return true;
+    },
+};
 
 (function () {
     function demarrer() {

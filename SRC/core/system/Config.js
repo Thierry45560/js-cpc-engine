@@ -23,8 +23,12 @@ const Config_Manager = {
   debugMode:           false,
   /** @type {boolean} Cap emulation speed to real-time 50 Hz when true. */
   limitSpeed:          true,
-  /** @type {boolean} Uncapped turbo mode (CPU runs as fast as possible). */
+  /** @type {boolean} Uncapped Max turbo loop active (turboSpeed === 0 while running). */
   turboMode:           false,
+  /** @type {number} Selected speed percentage: 50, 100, 200, 400, or 0 for Max (uncapped). */
+  turboSpeed:          100,
+  /** @type {boolean} Keep audio output active while a turbo speed (>100% or Max) is selected. */
+  turboKeepSound:      false,
   /** @type {boolean} Digital joystick remapping enabled. */
   joystickEnabled:     true,
   /** @type {boolean} Audio output active. */
@@ -71,6 +75,19 @@ const Config_Manager = {
   },
 
   /**
+   * True only on the full console pages (body.pro-mode: the FR/EN/ES
+   * emulator pages with the visible settings panel). Game and play pages
+   * must not inherit nor persist the console options (sound/mute, RAM
+   * extension, turbo, auto-run, forced peripherals, ...).
+   * @returns {boolean}
+   */
+  isConsoleMode() {
+    return typeof document !== "undefined" && !!document.body &&
+      !!document.body.classList &&
+      document.body.classList.contains("pro-mode");
+  },
+
+  /**
    * Keeps the two RAM expansion checkboxes mutually exclusive: the CPC has
    * either 512 KB or 4 MB, never both. Ticking one clears the other.
    * Does nothing on pages that only expose #ram-option.
@@ -92,6 +109,7 @@ const Config_Manager = {
    * Called when the user confirms the settings panel.
    */
   saveConfiguration() {
+    if (!this.isConsoleMode()) return;
     const radio = (name) => document.querySelector(`input[type=radio][name=${name}]:checked`)?.value;
     const coche = (sel) => document.querySelector(sel)?.checked;
     setCookie("brand",    radio("brand"),    365);
@@ -99,8 +117,12 @@ const Config_Manager = {
     setCookie("monitor",  radio("monitor"),  365);
     setCookie("audio",    radio("audio"),    365);
     setCookie("crtc",     radio("crtc"),     365);
-    setCookie("floppy",   coche("#floppy-option"), 365);
-    setCookie("tape",     coche("#tape-option"),   365);
+    // Drive, tape and second-drive options are deliberately NOT saved: they
+    // describe the current machine's hardware and must reset with the page.
+    // Auto-run is a console preference too: once disabled in the settings
+    // panel it must stay disabled after a reload.
+    const autorun = document.querySelector("#autorun-option");
+    if (autorun) setCookie("autorun", autorun.checked, 365);
     // Only one expansion can be installed: "ram" is true for the 512 KB option
     // alone, "ram4" for the 4 MB one. Pages that predate the 4 MB control only
     // expose #ram-option and therefore always store the 512 KB choice.
@@ -108,6 +130,10 @@ const Config_Manager = {
     setCookie("ram",      ramKB === 512,  365);
     setCookie("ram4",     ramKB === 4096, 365);
     setCookie("sound",    Config_Manager.soundEnabled, 365);
+    setCookie("joystick", Config_Manager.joystickEnabled, 365);
+    setCookie("turbospeed", Config_Manager.turboSpeed === 0 ? "max" : String(Config_Manager.turboSpeed), 365);
+    const turboSound = document.querySelector("#turbo-sound-option");
+    if (turboSound) setCookie("turbosound", turboSound.checked, 365);
   },
 
   /**
@@ -117,6 +143,10 @@ const Config_Manager = {
    */
   loadConfiguration() {
     let val;
+    // Console options (mute, RAM extension, turbo, auto-run, forced
+    // peripherals, hardware radios) only apply on the console pages. Game and
+    // play pages run with the defaults below and never read these cookies.
+    const consoleMode = this.isConsoleMode();
 
     // Set the `checked` property (not the attribute): it is the real state
     // of the control, even if the user already toggled it.
@@ -125,11 +155,11 @@ const Config_Manager = {
       if (radio) radio.checked = true;
     };
 
-    val = getCookie("brand");
+    val = consoleMode ? getCookie("brand") : null;
     if (!["awa", "schneider", "amstrad"].includes(val)) val = "amstrad";
     cocher(`input[type=radio][name=brand][value=${val}]`);
 
-    val = getCookie("firmware");
+    val = consoleMode ? getCookie("firmware") : null;
     if (!["english", "french", "spanish"].includes(val)) {
       const detectedLayout = CPC_INPUT.detectLayoutFromNavigatorLanguage();
       val = ({ US: "english", FR: "french", ES: "spanish" })[detectedLayout];
@@ -140,29 +170,111 @@ const Config_Manager = {
     this.language = val;
     cocher(`input[type=radio][name=firmware][value=${val}]`);
 
-    val = getCookie("monitor");
+    val = consoleMode ? getCookie("monitor") : null;
     if (!["colour", "green", "grayscale"].includes(val)) val = "colour";
     cocher(`input[type=radio][name=monitor][value=${val}]`);
 
-    val = getCookie("audio");
+    val = consoleMode ? getCookie("audio") : null;
     if (!["mono", "stereo"].includes(val)) val = "stereo";
     cocher(`input[type=radio][name=audio][value=${val}]`);
 
-    val = getCookie("crtc");
+    val = consoleMode ? getCookie("crtc") : null;
     this.crtcSaved = ["type0", "type1", "type2", "type3"].includes(val);
     if (!this.crtcSaved) val = "type1";
     this.crtcType = val;
     cocher(`input[type=radio][name=crtc][value=${val}]`);
 
-    const floppy = document.querySelector("#floppy-option");
-    const tape   = document.querySelector("#tape-option");
     const ram    = document.querySelector("#ram-option");
     const ram4   = document.querySelector("#ram4-option");
-    if (floppy) floppy.checked = getCookie("floppy") === "true";
-    if (tape)   tape.checked   = getCookie("tape")   === "true";
-    if (ram)    ram.checked    = getCookie("ram")    === "true";
-    if (ram4)   ram4.checked   = getCookie("ram4")   === "true";
+    // No cookie yet (first visit) keeps auto-run enabled on console pages;
+    // game and play pages always force it on.
+    const autorun = document.querySelector("#autorun-option");
+    if (autorun) autorun.checked = consoleMode ? (getCookie("autorun") !== "false") : true;
+    if (ram)    ram.checked    = consoleMode && getCookie("ram")    === "true";
+    if (ram4)   ram4.checked   = consoleMode && getCookie("ram4")   === "true";
     if (ram4?.checked && ram) ram.checked = false;
+    // Forced peripherals are console-only overrides.
+    if (!consoleMode) {
+      const tape   = document.querySelector("#tape-option");
+      const floppy = document.querySelector("#floppy-option");
+      const drive2 = document.querySelector("#drive2-option");
+      if (tape)   tape.checked   = false;
+      if (floppy) floppy.checked = false;
+      if (drive2) drive2.checked = false;
+    }
+    this.joystickEnabled = consoleMode ? (getCookie("joystick") !== "false") : true;
+
+    if (!consoleMode) {
+      this.turboSpeed     = 100;
+      this.turboKeepSound = false;
+      this.soundEnabled   = true;
+    } else {
+      val = getCookie("turbospeed");
+      if (!["50", "100", "200", "400", "max"].includes(val)) val = "100";
+      this.turboSpeed = (val === "max") ? 0 : parseInt(val, 10);
+      this.turboKeepSound = getCookie("turbosound") === "true";
+    }
+    const turboSound = document.querySelector("#turbo-sound-option");
+    if (turboSound) turboSound.checked = this.turboKeepSound;
+  },
+
+  /**
+   * Peripherals fitted to the active CPC model.
+   *
+   *   464 (0)      : cassette deck
+   *   664 (1)      : 3-inch disk drive
+   *   6128 (2)     : 3-inch disk drive
+   *   6128+ (4)    : 3-inch disk drive and cartridge slot
+   *   464+ (5)     : cassette deck and cartridge slot
+   *   GX4000       : cartridge slot only (console profile)
+   *
+   * @returns {{ tape: boolean, floppy: boolean, cart: boolean }}
+   */
+  machinePeripherals() {
+    const val = document.querySelector("#snapshot")?.value || "";
+    if (val === "boot_gx4000") return { tape: false, floppy: false, cart: true };
+    // Before the first boot the selector is empty: loadInitialRoms() falls
+    // back to the CPC 6128, so use that profile instead of flashing the 464
+    // panels for one frame.
+    const model = (val === "" && Machine_Type === 0) ? 2 : Machine_Type;
+    return {
+      tape:   model === 0 || model === 5,
+      floppy: model === 1 || model === 2 || model === 4,
+      cart:   model >= 4,
+    };
+  },
+
+  /**
+   * Shows the drive, tape and cartridge panels that the active model actually
+   * has, then applies the three presence overrides from the settings panel.
+   *
+   * The overrides are session-only (never written to cookies):
+   *   #tape-option   — add a cassette deck to a model without one;
+   *   #floppy-option — add the disk drive to a model without one;
+   *   #drive2-option — add a second drive (B) when a drive is present.
+   *
+   * Used by applyConfiguration() and after every hard reset.
+   * @returns {void}
+   */
+  applyPeripheralVisibility() {
+    const machine = this.machinePeripherals();
+    const hasTape   = machine.tape   || !!document.querySelector("#tape-option")?.checked;
+    const hasFloppy = machine.floppy || !!document.querySelector("#floppy-option")?.checked;
+    const hasDriveB = hasFloppy && !!document.querySelector("#drive2-option")?.checked;
+
+    Tape_Recorder.ready  = hasTape;
+    Floppy_Drive_B.ready = hasDriveB;
+
+    const display = (selector, show) => {
+      const element = document.querySelector(selector);
+      if (element) element.style.display = show ? '' : 'none';
+    };
+    display("#fieldset-drivea", hasFloppy);
+    display("#fieldset-driveb", hasDriveB);
+    display("#fieldset-tape", hasTape);
+    display("#fieldset-cart", machine.cart);
+
+    if (!hasTape) document.querySelector("#tape-stop")?.click();
   },
 
   /**
@@ -173,12 +285,11 @@ const Config_Manager = {
    *   - Monitor palette (colour / green phosphor / grayscale)
    *   - Audio mixing mode (mono / stereo)
    *   - CRTC type (0–3) via polymorphic dispatch
-   *   - Drive B and tape recorder visibility
+   *   - Drive, tape and cartridge presence for the active model
    *   - RAM expansion size (none / 512 KB / 4 MB)
    */
   applyConfiguration() {
     const radio = (name) => document.querySelector(`input[type=radio][name=${name}]:checked`)?.value;
-    const visible = (sel) => (document.querySelector(sel)?.getClientRects().length ?? 0) > 0;
 
     const brandMap = { awa: 4, schneider: 5, amstrad: 7 };
     const brand    = radio("brand");
@@ -199,7 +310,7 @@ const Config_Manager = {
       // Firmware change: write the cookie first, then reload the page so that
       // the JavaScript context is rebuilt from scratch.
       if (firmwareActif && firmwareActif !== firmware) {
-        setCookie("firmware", firmware, 365);
+        if (this.isConsoleMode()) setCookie("firmware", firmware, 365);
 
         // Drop the ROM images cached by path so the new machine does not
         // start again with the previous ones.
@@ -244,26 +355,10 @@ const Config_Manager = {
       alert("[Error] default case triggered in config_update()");
     }
 
-    if (document.querySelector("#floppy-option")?.checked) {
-      Floppy_Drive_B.ready = true;
-      const b = document.querySelector("#fieldset-driveb");
-      if (visible("#fieldset-drivea") && b) b.style.display = '';
-    } else {
-      Floppy_Drive_B.ready = false;
-      const b = document.querySelector("#fieldset-driveb");
-      if (b) b.style.display = 'none';
-    }
+    this.applyPeripheralVisibility();
 
-    if (document.querySelector("#tape-option")?.checked) {
-      Tape_Recorder.ready = true;
-      const t = document.querySelector("#fieldset-tape");
-      if (visible("#fieldset-drivea") && t) t.style.display = '';
-    } else {
-      document.querySelector("#tape-stop")?.click();
-      Tape_Recorder.ready = false;
-      const t = document.querySelector("#fieldset-tape");
-      if (t) t.style.display = 'none';
-    }
+    const turboSound = document.querySelector("#turbo-sound-option");
+    if (turboSound) this.turboKeepSound = turboSound.checked;
 
     // A single choice, expressed by two exclusive checkboxes.
     const ram512 = document.querySelector("#ram-option");
@@ -363,14 +458,24 @@ const Config_Manager = {
   /**
    * Refreshes the FPS counter in the status bar.
    * Scheduled by `setInterval` at 1-second intervals (fpsUpdateTimer).
-   * In turbo mode the display shows virtual FPS and percentage of nominal speed.
+   * In turbo mode the display shows the selected speed label and the measured
+   * virtual FPS.
    */
   updateFps() {
     const elapsed = getElapsedTime();
-    const fps     = Math.round(1000 * Video_Hardware.frameCounter / elapsed);     window.statusElement.innerHTML = Config_Manager.turboMode
-      ? `⚡ TURBO @ ${fps} fps`
+    const fps     = Math.round(1000 * Video_Hardware.frameCounter / elapsed);
+    window.statusElement.innerHTML = Config_Manager.turboSpeed !== 100
+      ? `⚡ TURBO ${Config_Manager.turboSpeedLabel()} @ ${fps} fps`
       : `Running @ ${fps} fps`;
     Video_Hardware.frameCounter = 0;
     startTimer();
+  },
+
+  /**
+   * Human-readable label for the selected turbo speed.
+   * @returns {string} `"50%"`, `"100%"`, `"200%"`, `"400%"` or `"Max"`.
+   */
+  turboSpeedLabel() {
+    return this.turboSpeed === 0 ? "Max" : this.turboSpeed + "%";
   },
 };

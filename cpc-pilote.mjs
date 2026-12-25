@@ -1,0 +1,2497 @@
+#!/usr/bin/env node
+/**
+ * cpc-pilote.mjs — pilote en ligne de commande du moteur JS-CPC, sans interface.
+ *
+ * Un seul fichier, à placer à la racine du moteur (à côté de js/, ROM/ et DSK/).
+ * Toutes les actions sont données en options et s'exécutent dans l'ordre écrit :
+ * charger une disquette, taper une commande, attendre, appuyer sur une touche,
+ * courir jusqu'à un point d'arrêt (PC, registre, opcode, mémoire), dumper les
+ * registres, prendre une capture d'écran, extraire les sprites et le son…
+ *
+ * Deux façons de s'en servir :
+ *   - une seule ligne : la machine démarre, exécute les actions, s'arrête ;
+ *   - un CPC virtuel dans un fichier (--cpc jeu.cpc) : on crée la machine une
+ *     fois, puis chaque commande reprend le CPC là où il en était et le
+ *     réenregistre — charger une disquette, taper une commande, attendre,
+ *     appuyer sur une touche, capturer… comme sur un vrai CPC.
+ *
+ * Exemples :
+ *   node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
+ *   node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\r' --wait 10
+ *   node cpc-pilote.mjs --cpc jeu.cpc --key Space:300 --until-pc BE35 --dump --screenshot ecran.ppm
+ *   node cpc-pilote.mjs --dsk DSK/1942.DSK --type 'RUN"1942\r' --wait 8 \
+ *        --bp-pc 4000 --bp-mem C000=00 --run --timeout 20 --dump
+ *
+ * Node 18+ requis. Aucune dépendance.
+ */
+import fs from 'node:fs';
+import vm from 'node:vm';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const args = process.argv.slice(2);
+
+// ---------------------------------------------------------------------------
+//  Aide
+// ---------------------------------------------------------------------------
+
+const USAGE = `cpc-pilote.mjs — pilote JS-CPC sans interface (Node 18+)
+
+Usage :
+  node cpc-pilote.mjs [options de machine] [actions, dans l'ordre écrit]
+  node cpc-pilote.mjs --cpc FICHIER [actions, dans l'ordre écrit]
+
+CPC virtuel dans un fichier (persistant d'une commande à l'autre) :
+  --cpc FICHIER           fichier de la machine virtuelle : créé s'il n'existe pas,
+                          sinon repris tel quel (mémoire, CPU, écran, PSG, disquettes,
+                          clavier et file de saisie) puis réenregistré en fin de commande
+  --new                   recrée le fichier (avec les options machine / --dsk)
+  --no-save               ne réécrit pas le fichier d'état en fin de commande
+
+Machine (globales, où qu'elles soient placées ; servent à la création) :
+  --rom LANGUE            english (défaut), french, spanish
+  --layout US|FR|ES       clavier (défaut selon la langue du firmware)
+  --machine 6128|plus     6128 (défaut) ou CPC+
+  --ram N                  mémoire vive : 64, 128, 512 ou 4096 Ko (défaut 128)
+  --cpr FICHIER           cartouche CPC+ (implique un CPC+ ; sans --cpr : cartouche système)
+  --dsk FICHIER           disquette dans le lecteur A (au démarrage, ou insérée
+                          à ce point de la ligne avec --cpc)
+  --dsk-b FICHIER         disquette dans le lecteur B (idem)
+  --no-joystick           flèches = touches CPC au lieu de la manette (Ctrl/Alt = tir)
+
+Actions :
+  --wait SECONDES         exécute SECONDES secondes émulées
+  --type TEXTE            file de saisie clavier (\\r = Entrée, \\n = nouvelle ligne)
+  --enter                 appuie sur Entrée (équivaut à --type '\\r')
+  --key NOM[:MS]          appuie NOM pendant MS ms émulées (défaut 100)
+  --keydown NOM           maintient NOM enfoncé
+  --keyup NOM             relâche NOM
+  --run                   exécute jusqu'au prochain point d'arrêt ou --timeout
+  --cont, --resume        reprend après un point d'arrêt (exécute l'instruction courante puis --run)
+  --until-pc ADRESSE      raccourci : --bp-pc ADRESSE puis --run
+  --ticks N, --tstates N  exécute exactement N T-states émulés (sans points d'arrêt)
+  --timeout SECONDES      durée max de chaque --run (défaut 30 ; où qu'elle soit écrite)
+  --jmp ADRESSE           place le PC à ADRESSE (saut immédiat)
+  --step [N]              exécute N instructions (défaut 1)
+  --dump                  état complet : Z80, pile, CRTC, Gate Array, palette, PSG, sprites
+  --regs                  liste les registres Z80 (A, F, BC, DE, HL, IX, IY, SP, PC…)
+  --reg REG=VALEUR        modifie un registre (A, F, AF, BC, DE, HL, IX, IY, SP, PC, I, R…)
+  --disasm [ADRESSE[:N]]  désassemble N instructions (défaut : au PC, 8)
+  --peek ADR[:N]          lit la mémoire (vue CPU) : 1 octet ou N octets (alias --mem)
+  --peek DÉBUT-FIN        lit une plage mémoire incluse
+  --poke ADR=V1,V2,…      écrit des octets en mémoire à partir de ADR
+  --poke DÉBUT-FIN=V      remplit la plage mémoire avec V
+  --asic-ram [ADR[:N]]    lit la mémoire/registres ASIC (CPC+) : ADR[:N] ou tout (0x0000-0x0FFF)
+  --asic-poke ADR=V1,…    écrit dans l'espace ASIC (sprites, palette, registres)
+  --sprites PREFIX        sprites ASIC actifs : PREFIX.txt + PREFIX-spriteN.ppm
+  --sprite-list           liste les 16 sprites ASIC (position, taille, actif/inactif)
+  --sprite-set N,x=V,y=V,magx=V,magy=V  modifie les attributs d'un sprite ASIC (0-15)
+  --screenshot FICHIER[:x,y,w,h]  capture d'écran PPM ou PNG (défaut 768x272)
+  --audio FICHIER[:S]     enregistre S secondes émulées du PSG en WAV (défaut 5)
+  --ym FICHIER[:S]        enregistre S secondes du PSG au format YM (alias --ay)
+  --save FICHIER          sauvegarde un snapshot (.sna)
+  --load FICHIER          recharge un snapshot (.sna) — pour relancer depuis un point
+  --restart               redémarre la machine (ROM + disquettes, comme au lancement)
+  --dsk-new FICHIER[:A|B] crée une disquette vierge formatée et l'insère (A par défaut)
+  --dsk-list [A|B]        liste le catalogue de la disquette du lecteur A ou B
+  --dsk-put [A:|B:]NOM,ADR,LONGUEUR  écrit NOM sur la disquette depuis la mémoire (hex)
+  --dsk-save FICHIER[:A|B]  enregistre la disquette du lecteur au format .dsk
+
+Points d'arrêt :
+  --bp-pc ADRESSE          PC = ADRESSE
+  --bp-reg REG=VALEUR      REG parmi A,F,B,C,D,E,H,L,AF,BC,DE,HL,IX,IY,SP,I,R,IM,AF',BC',DE',HL'
+  --bp-op CODE             premier octet à PC = CODE (ex. 76 = HALT)
+  --bp-mem ADRESSE=VALEUR  octet mémoire (vue CPU) = VALEUR
+  --bp-mem DÉBUT-FIN=VALEUR  un octet de la plage vaut VALEUR
+  Plusieurs points d'arrêt : le premier satisfait arrête.
+  --bp-add COND           ajoute un point d'arrêt permanent (gardé dans l'état --cpc) :
+                           pc=C6E5 | op=F3 | mem=C000=0F | mem=C000-C0FF=0F | A=42
+  --bp-list                liste les points d'arrêt permanents (index, condition)
+  --bp-del N               supprime le point d'arrêt permanent N (index de --bp-list)
+  --bp-clear               supprime tous les points d'arrêt permanents
+  Les --bp-pc/--bp-reg/--bp-op/--bp-mem ne valent que pour le --run / --until-pc suivant ;
+  les points --bp-add restent actifs pour tous les --run / --cont / --until-pc.
+
+Modificateurs de la prochaine action --wait ou --run :
+  --trace DÉBUT-FIN[:MAX]  journalise les accès mémoire du Z80 dans la plage (défaut MAX 200)
+  --history N              affiche les N dernières instructions exécutées avant l'arrêt
+
+Divers :
+  --quiet                 masque les lignes de progression
+  -h, --help              cette aide
+
+Nombres : adresses, codes et valeurs en HEXADÉCADÉRAL (0x facultatif) ;
+secondes et millisecondes en décimal. Touches : noms KeyboardEvent.code
+(KeyA, Digit1, Enter, F1, Numpad8…) ou alias UP, DOWN, LEFT, RIGHT, SPACE,
+ENTER, ESC, TAB, BACKSPACE, DEL, COPY, FIRE1 (Ctrl), FIRE2 (Alt), SHIFT ;
+ou une position brute de la matrice LINE:BIT (ex. 9:4).
+
+Fonctionnement :
+  Le pilote n'ouvre pas de session interactive : il exécute les actions dans
+  l'ordre, puis s'arrête et rend la main. Sans option, il affiche cette aide.
+  --run n'est pas obligatoire : il exécute jusqu'au prochain point d'arrêt ou
+  jusqu'à --timeout (30 s émulées par défaut). Pendant une exécution longue,
+  Ctrl+C interrompt le pilote ; l'état --cpc n'est alors pas réécrit.
+
+Exemples :
+  # Un CPC virtuel dans jeu.cpc : une commande par étape
+  node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
+  node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\\r' --wait 10
+  node cpc-pilote.mjs --cpc jeu.cpc --key Space:300 --wait 5 --screenshot ecran.ppm
+  node cpc-pilote.mjs --cpc jeu.cpc --bp-pc BE35 --run --dump
+  node cpc-pilote.mjs --cpc jeu.cpc --restart
+
+  # Ou tout en une ligne
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 10 \\
+       --key Space:300 --until-pc BE35 --dump --screenshot ecran.ppm
+  node cpc-pilote.mjs --cpr monjeu.cpr --wait 3 --sprites sortie/sprites --audio musique.wav:10
+  node cpc-pilote.mjs --load etat.sna --history 32 --until-pc 4000 --dump
+
+  # Débogueur sur un CPC virtuel
+  node cpc-pilote.mjs --cpc jeu.cpc --ram 512 --bp-add pc=BE35 --bp-add A=42 --bp-list
+  node cpc-pilote.mjs --cpc jeu.cpc --run --timeout 10 --regs --peek C000:16 --disasm
+  node cpc-pilote.mjs --cpc jeu.cpc --poke C000=01,02 --reg SP=BF00 --jmp 4000 --ticks 50000
+  node cpc-pilote.mjs --cpc jeu.cpc --cont --timeout 5 --sprite-list --screenshot ecran.png
+  node cpc-pilote.mjs --cpc jeu.cpc --dsk-new disquette.dsk --poke 4000=3E,42,C9 \\
+       --dsk-put JEU.BIN,4000,3,H --dsk-list --dsk-save copie.dsk --ym musique.ym:5
+`;
+
+if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
+    console.log(USAGE);
+    process.exit(0);
+}
+
+// ---------------------------------------------------------------------------
+//  Petits utilitaires
+// ---------------------------------------------------------------------------
+
+function fail(msg) {
+    console.error(`[cpc-pilote] ${msg}`);
+    process.exit(1);
+}
+
+function hex(v, n = 4) {
+    return (v >>> 0).toString(16).toUpperCase().padStart(n, '0');
+}
+
+/** Nombre hexadécimal (0x ou $ facultatif). */
+function hexNum(s, what = 'nombre') {
+    const t = String(s).trim().replace(/^\$/, '0x');
+    if (!/^(0x)?[0-9a-f]+$/i.test(t)) fail(`${what} invalide : « ${s} » (hexadécimal attendu)`);
+    return parseInt(t, 16);
+}
+
+function decNum(s, what = 'nombre') {
+    const n = Number(String(s).replace(',', '.'));
+    if (!Number.isFinite(n) || n < 0) fail(`${what} invalide : « ${s} »`);
+    return n;
+}
+
+function unescapeText(s) {
+    return String(s).replace(/\\(.)/g, (m, c) => (
+        c === 'r' ? '\r' : c === 'n' ? '\n' : c === 't' ? '\t' : c === '\\' ? '\\' : m
+    ));
+}
+
+/** « fichier:5 » → { file:'fichier', seconds:5 } (le suffixe n'est pris que s'il est numérique). */
+function splitFileNumber(s) {
+    const m = /^(.*):(\d+(?:\.\d+)?)$/.exec(s);
+    return m ? { file: m[1], num: Number(m[2]) } : { file: s, num: null };
+}
+
+/** « fichier:A » / « fichier:B » → { file, drive } (lecteur A par défaut). */
+function splitFileDrive(s) {
+    const m = /^(.*):([AB])$/i.exec(s);
+    return m ? { file: m[1], drive: m[2].toUpperCase() } : { file: s, drive: 'A' };
+}
+
+const REG_8 = ['A', 'F', 'B', 'C', 'D', 'E', 'H', 'L', 'I', 'R', 'IM', 'IFF1', 'IFF2'];
+const REG_ALT8 = ["A'", "F'", "B'", "C'", "D'", "E'", "H'", "L'"];
+const REG_16 = ['AF', 'BC', 'DE', 'HL', 'IX', 'IY', 'SP', 'PC', 'WZ'];
+const REG_ALT16 = ["AF'", "BC'", "DE'", "HL'"];
+
+function normalizeReg(name) {
+    return String(name).trim().toUpperCase().replace(/’/g, "'");
+}
+
+function isKnownReg(reg) {
+    return REG_8.includes(reg) || REG_16.includes(reg) || REG_ALT16.includes(reg) || REG_ALT8.includes(reg);
+}
+
+/** « ADR=VALEUR » / « DÉBUT-FIN=VALEUR » → écriture mémoire (séquence ou remplissage). */
+function parsePokeSpec(s, what = '--poke') {
+    const eq = s.indexOf('=');
+    if (eq < 0) fail(`${what} attend ADRESSE=VALEUR[,VALEUR…] ou DÉBUT-FIN=VALEUR (reçu « ${s} »)`);
+    const left = s.slice(0, eq).trim();
+    const rawVals = s.slice(eq + 1).split(',').map((x) => x.trim()).filter((x) => x.length > 0);
+    if (rawVals.length === 0) fail(`${what} : valeur manquante`);
+    const values = rawVals.map((v) => hexNum(v, 'valeur') & 0xFF);
+    if (left.includes('-')) {
+        const [a, b] = left.split('-');
+        const lo = hexNum(a, 'adresse') & 0xFFFF;
+        const hi = hexNum(b, 'adresse') & 0xFFFF;
+        if (hi < lo) fail(`${what} : plage inversée ${left}`);
+        return { lo, hi, values: [values[0]], fill: true };
+    }
+    return { lo: hexNum(left, 'adresse') & 0xFFFF, hi: null, values, fill: false };
+}
+
+/** « pc=C6E5 », « op=F3 », « mem=C000=0F », « reg=A=42 » ou « A=42 » → point d'arrêt. */
+function parseBpSpec(raw) {
+    const s = String(raw).trim();
+    let m;
+    if ((m = /^pc\s*[:=]\s*(.+)$/i.exec(s))) {
+        const addr = hexNum(m[1], 'adresse') & 0xFFFF;
+        return { kind: 'pc', value: addr, label: `pc=${hex(addr)}` };
+    }
+    if ((m = /^op(?:code)?\s*[:=]\s*(.+)$/i.exec(s))) {
+        const code = hexNum(m[1], 'opcode') & 0xFF;
+        return { kind: 'op', value: code, label: `opcode ${hex(code, 2)}` };
+    }
+    if ((m = /^mem\s*[:=]\s*(.+)$/i.exec(s))) {
+        return parseBpMemSpec(m[1]);
+    }
+    const rest = (m = /^reg\s*[:=]\s*(.+)$/i.exec(s)) ? m[1] : s;
+    const eq = rest.indexOf('=');
+    if (eq < 0) fail(`point d'arrêt invalide : « ${raw} » (ex. pc=C6E5, op=F3, mem=C000=0F, A=42)`);
+    const reg = normalizeReg(rest.slice(0, eq));
+    if (!isKnownReg(reg)) fail(`point d'arrêt : registre inconnu « ${reg} »`);
+    const value = hexNum(rest.slice(eq + 1), 'valeur');
+    const width = REG_16.includes(reg) || REG_ALT16.includes(reg) ? 4 : 2;
+    return { kind: 'reg', reg, value, label: `reg ${reg}=${hex(value, width)}` };
+}
+
+function parseBpMemSpec(spec) {
+    const eq = spec.indexOf('=');
+    if (eq < 0) fail(`point d'arrêt mémoire invalide : « ${spec} » (attendu ADRESSE=VALEUR ou DÉBUT-FIN=VALEUR)`);
+    const zone = spec.slice(0, eq).trim();
+    const value = hexNum(spec.slice(eq + 1), 'valeur') & 0xFF;
+    if (zone.includes('-')) {
+        const [a, b] = zone.split('-');
+        const lo = hexNum(a, 'adresse') & 0xFFFF;
+        const hi = hexNum(b, 'adresse') & 0xFFFF;
+        if (hi < lo) fail(`point d'arrêt mémoire : plage inversée ${zone}`);
+        return { kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}-${hex(hi)}=${hex(value, 2)}` };
+    }
+    const lo = hexNum(zone, 'adresse') & 0xFFFF;
+    return { kind: 'mem', lo, hi: lo, value, label: `mem ${hex(lo)}=${hex(value, 2)}` };
+}
+
+// ---------------------------------------------------------------------------
+//  Lecture des options → options machine + liste d'actions ordonnées
+// ---------------------------------------------------------------------------
+
+const machineOpts = {
+    rom: 'english', layout: null, machine: '6128', cpr: null, ramKB: 128,
+    dskA: null, dskB: null, joystick: true, quiet: false,
+};
+const RAM_SIZES = [64, 128, 512, 4096];
+
+/** Anciens états approximatifs → palier natif le plus proche. */
+function normalizeRamKB(v) {
+    const n = Number(v);
+    if (RAM_SIZES.includes(n)) return n;
+    if (n === 256) return 512;
+    if (n === 1024 || n === 2048) return 4096;
+    return 128;
+}
+let runTimeout = 30;
+const actions = [];
+const fileOpts = { path: null, forceNew: false, noSave: false };
+const explicitMachineOpts = new Set();
+let pendingBps = [];
+let savedBps = []; // points d'arrêt permanents (--bp-add), sauvegardés dans l'état --cpc
+let pendingMods = { trace: null, historyN: 0 };
+
+function takeMods() {
+    const m = pendingMods;
+    pendingMods = { trace: null, historyN: 0 };
+    return m;
+}
+
+for (let i = 0; i < args.length; i++) {
+    let arg = args[i];
+    let inline = null;
+    if (arg.startsWith('--') && arg.includes('=')) {
+        const k = arg.indexOf('=');
+        inline = arg.slice(k + 1);
+        arg = arg.slice(0, k);
+    }
+    const val = () => {
+        if (inline !== null) return inline;
+        if (i + 1 >= args.length) fail(`l'option ${arg} attend une valeur`);
+        return args[++i];
+    };
+    const flag = () => {
+        if (inline !== null) fail(`l'option ${arg} ne prend pas de valeur`);
+    };
+
+    switch (arg) {
+        // ---- machine -----------------------------------------------------
+        case '--cpc': fileOpts.path = val(); break;
+        case '--new': flag(); fileOpts.forceNew = true; break;
+        case '--no-save': flag(); fileOpts.noSave = true; break;
+        case '--rom': {
+            const v = val().toLowerCase();
+            if (!['english', 'french', 'spanish'].includes(v)) fail(`--rom : english, french ou spanish (reçu « ${v} »)`);
+            machineOpts.rom = v;
+            explicitMachineOpts.add('--rom');
+            break;
+        }
+        case '--layout': {
+            const v = val().toUpperCase();
+            if (!['US', 'FR', 'ES'].includes(v)) fail(`--layout : US, FR ou ES (reçu « ${v} »)`);
+            machineOpts.layout = v;
+            explicitMachineOpts.add('--layout');
+            break;
+        }
+        case '--machine': {
+            const v = val().toLowerCase();
+            if (v !== '6128' && v !== 'plus') fail(`--machine : 6128 ou plus (reçu « ${v} »)`);
+            machineOpts.machine = v;
+            explicitMachineOpts.add('--machine');
+            break;
+        }
+        case '--ram': {
+            const n = parseInt(val(), 10);
+            if (!RAM_SIZES.includes(n)) fail(`--ram : 64, 128, 512 ou 4096 (reçu « ${n} »)`);
+            machineOpts.ramKB = n;
+            explicitMachineOpts.add('--ram');
+            break;
+        }
+        case '--cpr':  machineOpts.cpr = val(); explicitMachineOpts.add('--cpr'); break;
+        case '--dsk': {
+            machineOpts.dskA = val();
+            actions.push({ type: 'dsk', drive: 'A', file: machineOpts.dskA });
+            break;
+        }
+        case '--dsk-b': {
+            machineOpts.dskB = val();
+            actions.push({ type: 'dsk', drive: 'B', file: machineOpts.dskB });
+            break;
+        }
+        case '--dsk-new': {
+            const { file, drive } = splitFileDrive(val());
+            actions.push({ type: 'dskNew', file, drive });
+            break;
+        }
+        case '--dsk-save': {
+            const { file, drive } = splitFileDrive(val());
+            actions.push({ type: 'dskSave', file, drive });
+            break;
+        }
+        case '--dsk-list': {
+            let drive = 'A';
+            if (inline !== null) drive = inline.toUpperCase();
+            else if (args[i + 1] && /^[AB]$/i.test(args[i + 1])) drive = args[++i].toUpperCase();
+            if (drive !== 'A' && drive !== 'B') fail('--dsk-list : lecteur A ou B attendu');
+            actions.push({ type: 'dskList', drive });
+            break;
+        }
+        case '--dsk-put': {
+            let s = val();
+            let drive = 'A';
+            const dm = /^([AB]):(.*)$/i.exec(s);
+            if (dm) { drive = dm[1].toUpperCase(); s = dm[2]; }
+            const parts = s.split(',');
+            if (parts.length !== 3 && parts.length !== 4) fail(`--dsk-put attend [A:|B:]NOM,ADRESSE,LONGUEUR[,H] (reçu « ${s} »)`);
+            const name = parts[0].trim();
+            const addr = hexNum(parts[1], 'adresse') & 0xFFFF;
+            const length = hexNum(parts[2], 'longueur');
+            if (length <= 0) fail('--dsk-put : longueur nulle');
+            if (addr + length > 0x10000) fail('--dsk-put : la plage dépasse 64 Ko');
+            let header = false;
+            if (parts.length === 4) {
+                const opt = parts[3].trim().toLowerCase();
+                if (opt !== 'h' && opt !== 'header' && opt !== 'amsdos') fail(`--dsk-put : option inconnue « ${parts[3]} » (H pour en-tête AMSDOS)`);
+                header = true;
+            }
+            if (header && length > 0xFF00) fail('--dsk-put : fichier trop grand pour un en-tête AMSDOS (64 Ko max)');
+            actions.push({ type: 'dskPut', drive, name, addr, length, header });
+            break;
+        }
+        case '--no-joystick': flag(); machineOpts.joystick = false; break;
+        case '--quiet': flag(); machineOpts.quiet = true; break;
+
+        // ---- exécution ---------------------------------------------------
+        case '--wait': {
+            const seconds = decNum(val(), 'durée de --wait');
+            actions.push({ type: 'run', label: 'wait', maxSeconds: seconds, bps: [], ...takeMods() });
+            break;
+        }
+        case '--run': {
+            flag();
+            actions.push({ type: 'run', label: 'run', useTimeout: true, includeSaved: true, bps: pendingBps.slice(), ...takeMods() });
+            pendingBps = [];
+            break;
+        }
+        case '--cont':
+        case '--resume': {
+            flag();
+            actions.push({ type: 'run', label: 'cont', useTimeout: true, includeSaved: true, skipOne: true, bps: pendingBps.slice(), ...takeMods() });
+            pendingBps = [];
+            break;
+        }
+        case '--until-pc': {
+            const addr = hexNum(val(), 'adresse');
+            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${hex(addr)}` });
+            actions.push({ type: 'run', label: 'run', useTimeout: true, includeSaved: true, bps: pendingBps.slice(), ...takeMods() });
+            pendingBps = [];
+            break;
+        }
+        case '--ticks':
+        case '--tstates': {
+            const n = Math.max(1, Math.round(decNum(val(), 'nombre de T-states')));
+            actions.push({ type: 'run', label: 'ticks', ticks: n, bps: [], ...takeMods() });
+            break;
+        }
+        case '--jmp': actions.push({ type: 'jmp', addr: hexNum(val(), 'adresse') & 0xFFFF }); break;
+        case '--timeout': runTimeout = decNum(val(), 'durée de --timeout'); break; // globale, dernier gagne
+        case '--step': {
+            const n = inline !== null ? decNum(inline, 'nombre de pas') : (args[i + 1] && /^\d+$/.test(args[i + 1]) ? decNum(args[++i]) : 1);
+            actions.push({ type: 'step', count: Math.max(1, Math.round(n)) });
+            break;
+        }
+
+        // ---- points d'arrêt ----------------------------------------------
+        case '--bp-pc': {
+            const addr = hexNum(val(), 'adresse');
+            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${hex(addr)}` });
+            break;
+        }
+        case '--bp-reg': {
+            const s = val();
+            const eq = s.indexOf('=');
+            if (eq < 0) fail(`--bp-reg attend REG=VALEUR (reçu « ${s} »)`);
+            const reg = s.slice(0, eq).trim().toUpperCase().replace('’', "'");
+            const value = hexNum(s.slice(eq + 1), 'valeur');
+            const width = ['A', 'F', 'B', 'C', 'D', 'E', 'H', 'L', 'I', 'R', 'IM', 'IFF1', 'IFF2'].includes(reg) ? 2 : 4;
+            pendingBps.push({ kind: 'reg', reg, value, label: `reg ${reg}=${hex(value, width)}` });
+            break;
+        }
+        case '--bp-op': {
+            const code = hexNum(val(), 'opcode');
+            pendingBps.push({ kind: 'op', value: code & 0xFF, label: `opcode ${hex(code & 0xFF, 2)}` });
+            break;
+        }
+        case '--bp-mem': {
+            const s = val();
+            const eq = s.indexOf('=');
+            if (eq < 0) fail(`--bp-mem attend ADRESSE=VALEUR ou DÉBUT-FIN=VALEUR (reçu « ${s} »)`);
+            const spec = s.slice(0, eq).trim();
+            const value = hexNum(s.slice(eq + 1), 'valeur') & 0xFF;
+            let lo, hi;
+            if (spec.includes('-')) {
+                const [a, b] = spec.split('-');
+                lo = hexNum(a, 'adresse') & 0xFFFF;
+                hi = hexNum(b, 'adresse') & 0xFFFF;
+                if (hi < lo) fail(`--bp-mem : plage inversée ${spec}`);
+                pendingBps.push({ kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}-${hex(hi)}=${hex(value, 2)}` });
+            } else {
+                lo = hi = hexNum(spec, 'adresse') & 0xFFFF;
+                pendingBps.push({ kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}=${hex(value, 2)}` });
+            }
+            break;
+        }
+        case '--bp-add': {
+            const bp = parseBpSpec(val());
+            actions.push({ type: 'bpAdd', bp });
+            break;
+        }
+        case '--bp-list': flag(); actions.push({ type: 'bpList' }); break;
+        case '--bp-del': {
+            const parts = val().split(',').map((x) => x.trim()).filter(Boolean);
+            if (parts.length === 0) fail('--bp-del attend un index');
+            const idxs = parts.map((x) => {
+                const n = Number(x);
+                if (!Number.isInteger(n) || n < 0) fail(`--bp-del : index invalide « ${x} »`);
+                return n;
+            });
+            actions.push({ type: 'bpDel', idxs });
+            break;
+        }
+        case '--bp-clear': flag(); actions.push({ type: 'bpClear' }); break;
+        case '--history': {
+            const n = Math.max(1, Math.round(decNum(val(), 'taille de --history')));
+            pendingMods.historyN = n;
+            break;
+        }
+        case '--trace': {
+            const s = val();
+            const m = /^([^-]+)-([^:]+)(?::(\d+))?$/.exec(s);
+            if (!m) fail(`--trace attend DÉBUT-FIN[:MAX] (reçu « ${s} »)`);
+            pendingMods.trace = {
+                lo: hexNum(m[1], 'début de plage') & 0xFFFF,
+                hi: hexNum(m[2], 'fin de plage') & 0xFFFF,
+                max: m[3] ? Math.max(1, Number(m[3])) : 200,
+            };
+            if (pendingMods.trace.hi < pendingMods.trace.lo) fail(`--trace : plage inversée ${s}`);
+            break;
+        }
+
+        // ---- clavier -----------------------------------------------------
+        case '--type': actions.push({ type: 'type', text: unescapeText(val()) }); break;
+        case '--enter': flag(); actions.push({ type: 'key', name: 'Enter', holdMs: 100 }); break;
+        case '--key': {
+            const s = val();
+            const c = s.lastIndexOf(':');
+            let name = s, holdMs = 100;
+            if (c > 0 && /^\d+(?:\.\d+)?$/.test(s.slice(c + 1))) {
+                name = s.slice(0, c);
+                holdMs = decNum(s.slice(c + 1), 'durée de --key');
+            }
+            actions.push({ type: 'key', name, holdMs });
+            break;
+        }
+        case '--keydown': actions.push({ type: 'keydown', name: val() }); break;
+        case '--keyup':   actions.push({ type: 'keyup', name: val() }); break;
+
+        // ---- registres et mémoire ------------------------------------------
+        case '--regs': flag(); actions.push({ type: 'regs' }); break;
+        case '--reg':
+        case '--set-reg': {
+            const s = val();
+            const eq = s.indexOf('=');
+            if (eq < 0) fail(`${arg} attend REG=VALEUR (reçu « ${s} »)`);
+            const reg = normalizeReg(s.slice(0, eq));
+            if (!isKnownReg(reg)) fail(`${arg} : registre inconnu « ${reg} »`);
+            const value = hexNum(s.slice(eq + 1), 'valeur');
+            actions.push({ type: 'setReg', reg, value });
+            break;
+        }
+        case '--peek':
+        case '--mem': {
+            const s = val().trim();
+            const range = /^([0-9a-fx$]+)-([0-9a-fx$]+)$/i.exec(s);
+            if (range) {
+                const lo = hexNum(range[1], 'adresse') & 0xFFFF;
+                const hi = hexNum(range[2], 'adresse') & 0xFFFF;
+                if (hi < lo) fail(`${arg} : plage inversée ${s}`);
+                actions.push({ type: 'peek', addr: lo, count: hi - lo + 1 });
+            } else {
+                const m = /^([^:]+)(?::(\d+))?$/.exec(s);
+                if (!m) fail(`${arg} attend ADRESSE[:N] ou DÉBUT-FIN (reçu « ${s} »)`);
+                const addr = hexNum(m[1], 'adresse') & 0xFFFF;
+                const count = m[2] ? Math.max(1, decNum(m[2], 'nombre')) : 1;
+                actions.push({ type: 'peek', addr, count });
+            }
+            break;
+        }
+        case '--poke': {
+            const p = parsePokeSpec(val(), '--poke');
+            actions.push({ type: 'poke', ...p });
+            break;
+        }
+        case '--asic-ram': {
+            let spec = null;
+            if (inline !== null) spec = inline;
+            else if (args[i + 1] && !args[i + 1].startsWith('--')) spec = args[++i];
+            if (spec === null) {
+                actions.push({ type: 'asicPeek', addr: 0, count: 0x1000 });
+            } else {
+                const range = /^([0-9a-fx$]+)-([0-9a-fx$]+)$/i.exec(spec.trim());
+                if (range) {
+                    const lo = hexNum(range[1], 'adresse');
+                    const hi = hexNum(range[2], 'adresse');
+                    if (hi < lo) fail(`--asic-ram : plage inversée ${spec}`);
+                    actions.push({ type: 'asicPeek', addr: lo, count: hi - lo + 1 });
+                } else {
+                    const m = /^([^:]+)(?::(\d+))?$/.exec(spec.trim());
+                    if (!m) fail(`--asic-ram attend ADRESSE[:N] (reçu « ${spec} »)`);
+                    const addr = hexNum(m[1], 'adresse');
+                    const count = m[2] ? Math.max(1, decNum(m[2], 'nombre')) : 1;
+                    actions.push({ type: 'asicPeek', addr, count });
+                }
+            }
+            break;
+        }
+        case '--asic-poke': {
+            const p = parsePokeSpec(val(), '--asic-poke');
+            actions.push({ type: 'asicPoke', ...p });
+            break;
+        }
+        case '--sprite-list':
+        case '--sprites-list': flag(); actions.push({ type: 'spriteList' }); break;
+        case '--sprite-set': {
+            const s = val();
+            const parts = s.split(',').map((x) => x.trim()).filter(Boolean);
+            if (parts.length < 2) fail('--sprite-set attend N,x=V,y=V,magx=V,magy=V');
+            const index = Number(parts[0].replace(/^#/, ''));
+            if (!Number.isInteger(index) || index < 0 || index > 15) fail('--sprite-set : index de sprite 0 à 15 attendu');
+            const fields = {};
+            for (const p of parts.slice(1)) {
+                const eq = p.indexOf('=');
+                if (eq < 0) fail(`--sprite-set : champ invalide « ${p} »`);
+                const k = p.slice(0, eq).trim().toLowerCase();
+                const v = hexNum(p.slice(eq + 1), 'valeur');
+                if (!['x', 'y', 'magx', 'magy'].includes(k)) fail(`--sprite-set : champ inconnu « ${k} » (x, y, magx, magy)`);
+                fields[k] = v;
+            }
+            actions.push({ type: 'spriteSet', index, fields });
+            break;
+        }
+
+        // ---- sorties -----------------------------------------------------
+        case '--dump': flag(); actions.push({ type: 'dump' }); break;
+        case '--disasm': {
+            if (inline !== null) {
+                const m = /^([^:]+)(?::(\d+))?$/.exec(inline);
+                if (!m) fail(`--disasm attend ADRESSE[:N] (reçu « ${inline} »)`);
+                actions.push({ type: 'disasm', addr: hexNum(m[1], 'adresse'), count: m[2] ? Number(m[2]) : 8 });
+            } else if (args[i + 1] && !args[i + 1].startsWith('--') && /^[0-9a-fx$]+(?::\d+)?$/i.test(args[i + 1])) {
+                const m = /^([^:]+)(?::(\d+))?$/.exec(args[++i]);
+                actions.push({ type: 'disasm', addr: hexNum(m[1], 'adresse'), count: m[2] ? Number(m[2]) : 8 });
+            } else {
+                actions.push({ type: 'disasm', addr: null, count: 8 });
+            }
+            break;
+        }
+        case '--screenshot': {
+            const s = val();
+            const m = /^(.*):(\d+),(\d+),(\d+),(\d+)$/.exec(s);
+            if (m) {
+                actions.push({ type: 'screenshot', file: m[1], crop: { x: +m[2], y: +m[3], w: +m[4], h: +m[5] } });
+            } else {
+                actions.push({ type: 'screenshot', file: s, crop: null });
+            }
+            break;
+        }
+        case '--sprites': actions.push({ type: 'sprites', prefix: val() }); break;
+        case '--audio': {
+            const s = val();
+            const { file, num } = splitFileNumber(s);
+            actions.push({ type: 'audio', file, seconds: num === null ? 5 : num });
+            break;
+        }
+        case '--ym':
+        case '--ay': {
+            const s = val();
+            const { file, num } = splitFileNumber(s);
+            actions.push({ type: 'ym', file, seconds: num === null ? 5 : num });
+            break;
+        }
+        case '--save': actions.push({ type: 'save', file: val() }); break;
+        case '--load': actions.push({ type: 'load', file: val() }); break;
+        case '--restart': flag(); actions.push({ type: 'restart' }); break;
+
+        default:
+            fail(`option inconnue : ${arg} (voir --help)`);
+    }
+}
+
+if (fileOpts.forceNew && !fileOpts.path) fail('--new nécessite --cpc FICHIER');
+if (fileOpts.noSave && !fileOpts.path) fail('--no-save nécessite --cpc FICHIER');
+
+if (pendingBps.length > 0) {
+    console.error('[cpc-pilote] attention : des points d\'arrêt ne sont suivis d\'aucun --run / --until-pc et seront ignorés.');
+}
+
+// ---------------------------------------------------------------------------
+//  Stubs navigateur minimaux (le moteur est prévu pour un navigateur)
+// ---------------------------------------------------------------------------
+
+globalThis.window = globalThis;
+globalThis.alert = (m) => console.warn('[alert]', m);
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = () => 0;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.location = { reload() {} };
+Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US' }, configurable: true });
+globalThis.UI_Manager = new Proxy({}, { get: () => () => {} });
+
+const stubEl = () => ({
+    style: {},
+    classList: { add() {}, remove() {}, contains() { return false; } },
+    addEventListener() {}, appendChild() {}, insertAdjacentHTML() {},
+    querySelector() { return null; },
+});
+
+globalThis.document = {
+    readyState: 'complete',
+    body: { classList: { contains() { return false; } }, appendChild() {}, removeChild() {} },
+    documentElement: { lang: 'fr' },
+    head: { appendChild() {} },
+    activeElement: null,
+    hasFocus: () => true,
+    cookie: '',
+    addEventListener() {}, removeEventListener() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    getElementById() { return null; },
+    createElement: stubEl,
+};
+
+// ---------------------------------------------------------------------------
+//  Chargement du moteur (mêmes fichiers que la Console CPC, sans interface)
+// ---------------------------------------------------------------------------
+
+const ENGINE_FILES = [
+    'tools/Tools_Formatters.js', 'tools/ZipTools.js', 'tools/Z80Disassembler.js',
+    'core/cpu/Z80.js', 'core/memory/Memory.js', 'core/memory/RomLoader.js',
+    'core/system/PPI_8255.js', 'core/audio/AY38910.js',
+    'core/video/MC6845.js', 'core/video/ASIC.js', 'core/video/GateArray.js', 'core/video/Display.js',
+    'core/peripherals/cpc-keyboard-map.js', 'core/peripherals/Keyboard.js',
+    'core/peripherals/Lightgun.js', 'core/peripherals/Printer.js',
+    'core/peripherals/DSK_Parser.js', 'core/peripherals/FDC_Controller.js',
+    'core/peripherals/Tape.js', 'core/peripherals/Snapshot.js', 'core/peripherals/Cartouche.js',
+    'core/bus/IO_Bus.js', 'adapters/webaudio/WebAudioHost.js', 'core/bus/CPC_Bus.js',
+    'core/system/Config.js', 'core/system/Emulator_Core.js',
+];
+
+// Sur le site, le moteur est dans js/ ; dans le dépôt GitHub, dans SRC/.
+const ENGINE_DIR = ['js', 'SRC'].map((d) => path.join(ROOT, d))
+    .find((d) => fs.existsSync(d)) || path.join(ROOT, 'js');
+
+for (const f of ENGINE_FILES) {
+    const full = path.join(ENGINE_DIR, f);
+    if (!fs.existsSync(full)) fail(`fichier moteur introuvable : ${full}`);
+    vm.runInThisContext(fs.readFileSync(full, 'utf8'), { filename: f });
+}
+
+// Initialisation headless (équivalent de AppMain.init, sans DOM).
+const imageData = { data: new Uint8ClampedArray(783 * 272 * 4), width: 783, height: 272 };
+Video_Hardware.init({
+    getContext: () => ({ createImageData: () => imageData, fillStyle: '', putImageData() {}, fillRect() {} }),
+});
+PriManager.init();
+ASIC_Manager.init();
+Palette_Colors.init();
+Floppy_Drive_A.ledElement = stubEl();
+Floppy_Drive_B.ledElement = stubEl();
+
+Config_Manager.monitorPalette = Video_Hardware.paletteColor;
+Config_Manager.brandId = 7;
+Config_Manager.language = machineOpts.rom;
+Config_Manager.soundEnabled = false;
+Config_Manager.limitSpeed = false;
+Config_Manager.turboSpeed = 100;
+Config_Manager.volume = 0.75;
+Config_Manager.ramSizeKB = 0;
+Config_Manager.ramExpansion = false;
+Config_Manager.joystickEnabled = machineOpts.joystick;
+Memory_Manager.ramSizeKB = 0;
+Memory_Manager.ramExpansion = false;
+ROM_Manager.ramExpansion = false;
+
+// ---------------------------------------------------------------------------
+//  Accès mémoire et registres
+// ---------------------------------------------------------------------------
+
+const read8 = (a) => ROM_Manager.readMemory(a & 0xFFFF);
+const TICKS_PER_SECOND = 1_000_000; // un tick = 1 µs émulée (voir la boucle d'émulation)
+
+const log = (...a) => { if (!machineOpts.quiet) console.log(...a); };
+const out = (...a) => console.log(...a);
+
+function applyMachineType(mt) {
+    globalThis.Machine_Type = mt;
+    ROM_Manager.machineType = mt;
+    Memory_Manager.machineType = mt;
+    Video_Hardware.machineType = mt;
+    Palette_Colors.machineType = mt;
+    CRTC_Manager.machineType = mt;
+    ASIC_Manager.machineType = mt;
+    ASIC_DMA_Controller.machineType = mt;
+    PPI_8255.machineType = mt;
+    IO_Manager.machineType = mt;
+}
+
+const layoutForRom = { english: 'US', french: 'FR', spanish: 'ES' };
+
+function insertDisk(file, drive) {
+    if (!file) return;
+    const full = path.resolve(process.cwd(), file);
+    if (!fs.existsSync(full)) fail(`disquette introuvable : ${full}`);
+    drive.diskImage = DSK_Parser.parseFile(new Uint8Array(fs.readFileSync(full)));
+    drive.fileName = path.basename(full);
+    drive.MediaIn = true;
+    drive.ready = true;
+    if (drive.trackId !== undefined) drive.trackId = 0;
+    if (drive.currentSectorIdx !== undefined) drive.currentSectorIdx = 0;
+}
+
+/** Configuration machine effective pour une nouvelle machine. */
+function currentConfig() {
+    const plus = machineOpts.machine === 'plus' || !!machineOpts.cpr;
+    return {
+        rom: machineOpts.rom,
+        layout: machineOpts.layout || layoutForRom[machineOpts.rom],
+        machine: plus ? 'plus' : '6128',
+        cpr: machineOpts.cpr ? path.resolve(process.cwd(), machineOpts.cpr) : null,
+        joystick: machineOpts.joystick,
+        ramKB: machineOpts.ramKB,
+        dskA: machineOpts.dskA,
+        dskB: machineOpts.dskB,
+    };
+}
+
+/** Complète une configuration lue dans un fichier d'état. */
+function normalizeConfig(m) {
+    const src = m && typeof m === 'object' ? m : {};
+    const rom = ['english', 'french', 'spanish'].includes(src.rom) ? src.rom : 'english';
+    return {
+        rom,
+        layout: ['US', 'FR', 'ES'].includes(src.layout) ? src.layout : layoutForRom[rom],
+        machine: src.machine === 'plus' ? 'plus' : '6128',
+        cpr: src.cpr ? String(src.cpr) : null,
+        joystick: src.joystick !== false,
+        ramKB: normalizeRamKB(src.ramKB),
+    };
+}
+
+function boot(config, opts = {}) {
+    const plus = config.machine === 'plus' || !!config.cpr;
+    applyMachineType(plus ? 4 : 2);
+
+    const romDir = path.join(ROOT, 'ROM', config.rom);
+    const rom = (p) => new Uint8Array(fs.readFileSync(p));
+    const amsdos = path.join(ROOT, 'ROM', 'AMSDOS_0.5.ROM');
+
+    ROM_Manager.lowerRom.clear?.();
+    ROM_Manager.upperRoms.fill(null);
+
+    for (const d of [Floppy_Drive_A, Floppy_Drive_B]) {
+        d.diskImage = null;
+        d.MediaIn = false;
+        d.ready = false;
+        d.trackId = 0;
+        d.currentSectorIdx = 0;
+        d.fileName = 'disk.dsk';
+        d.isDirty = false;
+    }
+
+    if (plus) {
+        const lower = path.join(ROOT, 'ROM', '6128P.ROM');
+        const ams = path.join(ROOT, 'ROM', 'AMSDOS_0.7.ROM');
+        for (const p of [lower, path.join(romDir, 'BASIC1-1.ROM'), ams]) {
+            if (!fs.existsSync(p)) fail(`ROM introuvable : ${p}`);
+        }
+        ROM_Manager.loadLowerRom(rom(lower));
+        ROM_Manager.loadUpperRom(0, rom(path.join(romDir, 'BASIC1-1.ROM')));
+        ROM_Manager.loadUpperRom(7, rom(ams));
+        const cart = config.cpr
+            ? config.cpr
+            : path.join(romDir, 'CPC_PLUS.CPR');
+        Emulator_Core.reset();
+        if (fs.existsSync(cart)) {
+            CPR_Parser.parseFile(rom(cart));
+        } else if (opts.tolerateMissingCart) {
+            log(`[cpc] cartouche introuvable : ${cart} (ROMs reprises de l'état)`);
+        } else {
+            fail(`cartouche introuvable : ${cart}`);
+        }
+        ROM_Manager.selectAsicRom(0);
+        ROM_Manager.selectRom(0);
+        CRTC_Manager.P(CRTC_Type3);
+    } else {
+        const lower = path.join(romDir, '6128.ROM');
+        const basic = path.join(romDir, 'BASIC1-1.ROM');
+        for (const p of [lower, basic, amsdos]) {
+            if (!fs.existsSync(p)) fail(`ROM introuvable : ${p}`);
+        }
+        ROM_Manager.loadLowerRom(rom(lower));
+        ROM_Manager.loadUpperRom(0, rom(basic));
+        ROM_Manager.loadUpperRom(7, rom(amsdos));
+        Emulator_Core.reset();
+        ROM_Manager.loadROMs();
+        CRTC_Manager.P(CRTC_Type1);
+    }
+
+    // Taille mémoire : 6128 = 128 Ko de base ; au-delà, carte d'extension.
+    // Paliers natifs du moteur : 64 Ko (linéaire), 128 Ko (sans extension),
+    // 512 Ko (Dk'tronics, banques 64 Ko) et 4 Mo (banque étendue A10-A8).
+    const ramKB = config.ramKB || 128;
+    const engineRamKB = ramKB === 64 ? 64
+        : ramKB >= 4096 ? 4096
+        : ramKB > 128 ? 512 : 0;
+    Memory_Manager.ramSizeKB = engineRamKB;
+    Memory_Manager.ramExpansion = ramKB > 128;
+    ROM_Manager.ramExpansion = ramKB > 128;
+    Config_Manager.ramSizeKB = engineRamKB;
+    Config_Manager.ramExpansion = ramKB > 128;
+
+    Config_Manager.language = config.rom;
+    Config_Manager.monitorPalette = Video_Hardware.paletteColor;
+    Config_Manager.joystickEnabled = config.joystick !== false;
+    CPC_INPUT.keyboard.setLayout(config.layout || layoutForRom[config.rom]);
+    CPC_INPUT.keyboard.cancelAutotype();
+
+    Floppy_Drive_A.ready = true;
+    Floppy_Drive_B.ready = false;
+    insertDisk(config.dskA, Floppy_Drive_A);
+    insertDisk(config.dskB, Floppy_Drive_B);
+    if (config.dskB) Floppy_Drive_B.ready = true;
+
+    log(`[machine] CPC ${plus ? '+' : '6128'} · ${ramKB} Ko · ROM ${config.rom} · clavier ${CPC_INPUT.keyboard.layout}`
+        + (config.dskA ? ` · A: ${path.basename(config.dskA)}` : '')
+        + (config.dskB ? ` · B: ${path.basename(config.dskB)}` : ''));
+}
+
+// ---------------------------------------------------------------------------
+//  Exécution
+// ---------------------------------------------------------------------------
+
+function runTicks(ticks) {
+    const end = Emulator_Core.tStates + ticks;
+    while (Emulator_Core.tStates < end) CPU_Z80.exec();
+}
+
+function readReg(name) {
+    const z = CPU_Z80;
+    switch (name) {
+        case 'A': return z.r8[7];
+        case 'F': return z.r8[6];
+        case 'B': return z.r8[1];
+        case 'C': return z.r8[0];
+        case 'D': return z.r8[3];
+        case 'E': return z.r8[2];
+        case 'H': return z.r8[5];
+        case 'L': return z.r8[4];
+        case 'AF': return z.r16[3];
+        case 'BC': return z.r16[0];
+        case 'DE': return z.r16[1];
+        case 'HL': return z.r16[2];
+        case "AF'": return z.alt16[3];
+        case "BC'": return z.alt16[0];
+        case "DE'": return z.alt16[1];
+        case "HL'": return z.alt16[2];
+        case 'IX': return z.idxRegs[0];
+        case 'IY': return z.idxRegs[1];
+        case 'SP': return z.regSP;
+        case 'PC': return z.regPC;
+        case 'WZ': return z.regWZ;
+        case 'I': return z.regI;
+        case 'R': return z.regR;
+        case 'IM': return z.regIM;
+        case 'IFF1': return z.iff1;
+        case 'IFF2': return z.iff2;
+        case "A'": return z.alt8[7];
+        case "F'": return z.alt8[6];
+        case "B'": return z.alt8[1];
+        case "C'": return z.alt8[0];
+        case "D'": return z.alt8[3];
+        case "E'": return z.alt8[2];
+        case "H'": return z.alt8[5];
+        case "L'": return z.alt8[4];
+        default: return undefined;
+    }
+}
+
+function writeReg(name, value) {
+    const z = CPU_Z80;
+    const v8 = value & 0xFF;
+    const v16 = value & 0xFFFF;
+    const R8 = { A: 7, F: 6, B: 1, C: 0, D: 3, E: 2, H: 5, L: 4 };
+    const R8ALT = { "A'": 7, "F'": 6, "B'": 1, "C'": 0, "D'": 3, "E'": 2, "H'": 5, "L'": 4 };
+    const R16 = { AF: 3, BC: 0, DE: 1, HL: 2 };
+    const R16ALT = { "AF'": 3, "BC'": 0, "DE'": 1, "HL'": 2 };
+    if (name in R8) { z.r8[R8[name]] = v8; return; }
+    if (name in R8ALT) { z.alt8[R8ALT[name]] = v8; return; }
+    if (name in R16) { z.r16[R16[name]] = v16; return; }
+    if (name in R16ALT) { z.alt16[R16ALT[name]] = v16; return; }
+    switch (name) {
+        case 'IX': z.idxRegs[0] = v16; return;
+        case 'IY': z.idxRegs[1] = v16; return;
+        case 'SP': z.regSP = v16; return;
+        case 'PC': z.regPC = v16; return;
+        case 'WZ': z.regWZ = v16; return;
+        case 'I': z.regI = v8; return;
+        case 'R': z.regR = v8; return;
+        case 'IM': z.regIM = value & 7; return;
+        case 'IFF1': z.iff1 = value & 1; return;
+        case 'IFF2': z.iff2 = value & 1; return;
+    }
+    fail(`registre inconnu : ${name}`);
+}
+
+function bpMatch(bp, pc) {
+    switch (bp.kind) {
+        case 'pc': return pc === bp.value;
+        case 'op': return read8(pc) === bp.value;
+        case 'reg': {
+            const v = readReg(bp.reg);
+            if (v === undefined) fail(`registre inconnu : ${bp.reg}`);
+            return v === bp.value;
+        }
+        case 'mem': {
+            for (let a = bp.lo; a <= bp.hi; a++) if (read8(a) === bp.value) return true;
+            return false;
+        }
+    }
+    return false;
+}
+
+function nextPowerOfTwo(n) {
+    let p = 2;
+    while (p < n) p *= 2;
+    return p;
+}
+
+function printHistory(asked, size) {
+    const remplis = CPU_Z80.historiqueRemplis;
+    const start = Math.max(0, remplis - asked);
+    out(`[historique] ${remplis - start} dernière(s) instruction(s) exécutée(s) :`);
+    for (let i = start; i < remplis; i++) {
+        const addr = CPU_Z80.adresseExecutee(i);
+        const ins = Z80Disassembler.decoderUne((a) => read8(a), addr);
+        out(`  ${hex(addr)} : ${ins.octets.map((b) => hex(b, 2)).join(' ').padEnd(11)} ${ins.texte}`);
+    }
+}
+
+function executeRun(action) {
+    const bps = [...(action.bps || []), ...(action.includeSaved ? savedBps : [])];
+    const trace = action.trace;
+    const historyN = action.historyN || 0;
+    const useTrace = !!trace;
+    const useHistory = historyN > 0 && !useTrace;
+    if (historyN > 0 && useTrace) {
+        console.error('[cpc-pilote] --history ignoré : --trace utilise le même crochet interne.');
+    }
+
+    if (useHistory) CPU_Z80.activerHistorique(nextPowerOfTwo(historyN));
+
+    let traceLines = [];
+    let traceCount = 0;
+    let tracePc = 0;
+    if (useTrace) {
+        const { lo, hi, max } = trace;
+        CPU_Z80.brancherTrace({
+            m1(pc) { tracePc = pc; },
+            read(addr, val) {
+                if (addr < lo || addr > hi) return;
+                traceCount++;
+                if (traceLines.length < max) traceLines.push(`${hex(tracePc)} L ${hex(addr)} => ${hex(val, 2)}`);
+            },
+            write(addr, val) {
+                if (addr < lo || addr > hi) return;
+                traceCount++;
+                if (traceLines.length < max) traceLines.push(`${hex(tracePc)} W ${hex(addr)} <= ${hex(val, 2)}`);
+            },
+        });
+    }
+
+    const isTicks = action.ticks !== undefined;
+    const maxSeconds = action.useTimeout ? runTimeout : action.maxSeconds;
+    const limit = Emulator_Core.tStates + (isTicks ? Math.round(action.ticks) : Math.round(maxSeconds * TICKS_PER_SECOND));
+    // --cont : exécute l'instruction courante puis repart ; le point d'arrêt
+    // situé sur le PC de départ ne doit pas se redéclencher aussitôt.
+    const skipPc = action.skipOne ? CPU_Z80.regPC : -1;
+    let skipPcPending = skipPc >= 0;
+    if (action.skipOne) CPU_Z80.exec();
+    let hit = null;
+    for (;;) {
+        const pc = CPU_Z80.regPC;
+        const skipHere = skipPcPending && pc === skipPc;
+        if (skipPcPending && !skipHere) skipPcPending = false;
+        if (!skipHere) {
+            for (let i = 0; i < bps.length; i++) {
+                const bp = bps[i];
+                if (bp.kind === 'reg' && readReg(bp.reg) === undefined) {
+                    if (useTrace) CPU_Z80.detacherTrace();
+                    fail(`registre inconnu : ${bp.reg}`);
+                }
+                if (bpMatch(bp, pc)) { hit = bp; break; }
+            }
+        }
+        if (hit) break;
+        if (Emulator_Core.tStates >= limit) break;
+        CPU_Z80.exec();
+    }
+
+    if (useTrace) CPU_Z80.detacherTrace();
+
+    const t = Emulator_Core.tStates;
+    if (hit) {
+        out(`[bp] ${hit.label} atteint : PC=${hex(CPU_Z80.regPC)} T=${t} (${(t / TICKS_PER_SECOND).toFixed(2)} s)`);
+    } else if (isTicks) {
+        log(`[ticks] ${action.ticks} T-states → PC=${hex(CPU_Z80.regPC)} T=${t}`);
+    } else if (bps.length > 0) {
+        out(`[bp] aucun point d'arrêt atteint après ${maxSeconds} s (PC=${hex(CPU_Z80.regPC)} T=${t})`);
+    } else {
+        log(`[${action.label}] ${maxSeconds} s → PC=${hex(CPU_Z80.regPC)} T=${t}`);
+    }
+
+    if (useHistory) {
+        printHistory(historyN, nextPowerOfTwo(historyN));
+        CPU_Z80.desactiverHistorique();
+    }
+
+    if (useTrace) {
+        if (traceCount === 0) {
+            out(`[trace] aucun accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
+        } else {
+            out(`[trace] ${traceCount} accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
+            for (const l of traceLines) out(`  ${l}`);
+            if (traceCount > traceLines.length) out(`  … ${traceCount - traceLines.length} accès non affichés`);
+        }
+    }
+    return hit;
+}
+
+// ---------------------------------------------------------------------------
+//  Clavier
+// ---------------------------------------------------------------------------
+
+const KEY_ALIASES = {
+    UP: 'ArrowUp', DOWN: 'ArrowDown', LEFT: 'ArrowLeft', RIGHT: 'ArrowRight',
+    SPACE: 'Space', ENTER: 'Enter', RETURN: 'Enter', ESC: 'Escape',
+    TAB: 'Tab', BACKSPACE: 'Backspace', DEL: 'Delete', COPY: 'Insert',
+    FIRE: 'ControlLeft', FIRE1: 'ControlLeft', FIRE2: 'AltLeft',
+    SHIFT: 'ShiftLeft', CTRL: 'ControlLeft',
+};
+
+const heldKeys = new Map();
+
+function resolveKey(name) {
+    if (/^\d+:\d+$/.test(name)) {
+        const [line, bit] = name.split(':').map(Number);
+        if (line < 0 || line > 9 || bit < 0 || bit > 7) fail(`position matrice invalide : ${name}`);
+        return [{ line, bit }];
+    }
+    const code = KEY_ALIASES[name.toUpperCase()] || name;
+    const pos = CPC_INPUT.keyboard.translateCode(code);
+    if (!pos) fail(`touche inconnue : « ${name} » (voir --help)`);
+    return [pos];
+}
+
+function pressPositions(positions) {
+    for (const p of positions) CPC_INPUT.keyboard.pressKey(p.line, p.bit);
+}
+
+// Libère une touche dans l'ordre inverse de l'appui (utile si SHIFT est partagé).
+function releasePositionsReverse(positions) {
+    for (let i = positions.length - 1; i >= 0; i--) CPC_INPUT.keyboard.releaseKey(positions[i].line, positions[i].bit);
+}
+
+function keyDown(name) {
+    if (heldKeys.has(name)) return;
+    const positions = resolveKey(name);
+    heldKeys.set(name, positions);
+    pressPositions(positions);
+}
+
+function keyUp(name) {
+    const positions = heldKeys.get(name);
+    if (!positions) return;
+    heldKeys.delete(name);
+    releasePositionsReverse(positions);
+}
+
+function keyTap(name, holdMs) {
+    const positions = resolveKey(name);
+    pressPositions(positions);
+    runTicks(Math.max(1, Math.round(holdMs * 1000)));
+    releasePositionsReverse(positions);
+}
+
+// ---------------------------------------------------------------------------
+//  Dump de l'état
+// ---------------------------------------------------------------------------
+
+function dumpState() {
+    const z = CPU_Z80.getState();
+    const t = Emulator_Core.tStates;
+    out('==== ÉTAT ====');
+    out(`T=${t} (${(t / TICKS_PER_SECOND).toFixed(3)} s)  PC=${hex(z.PC)} SP=${hex(z.SP)} AF=${hex(z.AF)} BC=${hex(z.BC)} DE=${hex(z.DE)} HL=${hex(z.HL)}`);
+    out(`IX=${hex(z.IX)} IY=${hex(z.IY)} AF'=${hex(z.AF_alt)} BC'=${hex(z.BC_alt)} DE'=${hex(z.DE_alt)} HL'=${hex(z.HL_alt)}`);
+    out(`I=${hex(z.I, 2)} R=${hex(z.R, 2)} IM=${z.IM} IFF1=${z.iff1} IFF2=${z.iff2} HALT=${z.halted} WZ=${hex(z.WZ)}`);
+
+    const ici = Z80Disassembler.decoderUne((a) => read8(a), z.PC);
+    out(`PC -> ${ici.octets.map((b) => hex(b, 2)).join(' ').padEnd(11)} ${ici.texte}`);
+
+    const sp = z.SP;
+    out(`pile : ${[0, 1, 2, 3].map((i) => hex(read8(sp + i), 2)).join(' ')} -> ${hex(read8(sp) | (read8(sp + 1) << 8))}`);
+
+    out('CRTC : ' + Array.from(CRTC_Manager.registers).map((v, i) => `R${i}=${hex(v, 2)}`).join(' '));
+    out(`CRTC : start=${hex(CRTC_Manager.startAddress)} vcc=${CRTC_Manager.vcc} vlc=${CRTC_Manager.vlc_crtc} hcc=${CRTC_Manager.hcc_counter}`);
+    out(`GA : mode=${Video_Hardware.renderMode} pen=${Palette_Colors.selectedPen} romcfg=${hex(ROM_Manager.configRegister, 2)}`
+        + ` banking=${hex(Memory_Manager.bankingRegister, 2)} banks=[${Array.from(Memory_Manager.Bank).map((b) => b / 16384).join(',')}]`
+        + ` frame=${Video_Hardware.frameCounter}`);
+    out('Palette (index 12 bits) : ' + Array.from(Palette_Colors.hwColorIndex.slice(0, 17)).map((v) => hex(v, 3)).join(' '));
+    out('PSG : ' + Array.from(PSG_Sound_AY38910.Regs_Main).map((v, i) => `R${i}=${hex(v, 2)}`).join(' '));
+    if (typeof CPC_INPUT !== 'undefined') {
+        const m = Array.from(CPC_INPUT.keyboard.matrix);
+        const pressed = m.map((row, line) => row === 0xFF ? null : `L${line}=${hex(row, 2)}`).filter(Boolean);
+        out('Touches : ' + (pressed.length ? pressed.join(' ') : 'aucune'));
+    }
+
+    const actifs = PriManager.id.map((s, i) => ({ i, ...s })).filter((s) => s.magX && s.magY);
+    out('Sprites ASIC : ' + (actifs.length
+        ? actifs.map((s) => `#${s.i}@(${s.x},${s.y})x${s.magX}/${s.magY}`).join(' ')
+        : 'aucun'));
+}
+
+// ---------------------------------------------------------------------------
+//  Débogueur : registres, mémoire, ASIC, sprites
+// ---------------------------------------------------------------------------
+
+function printRegs() {
+    const z = CPU_Z80.getState();
+    out(`A=${hex(z.A, 2)} F=${hex(z.F, 2)} B=${hex(z.B, 2)} C=${hex(z.C, 2)} D=${hex(z.D, 2)} E=${hex(z.E, 2)} H=${hex(z.H, 2)} L=${hex(z.L, 2)}`);
+    out(`AF=${hex(z.AF)} BC=${hex(z.BC)} DE=${hex(z.DE)} HL=${hex(z.HL)} IX=${hex(z.IX)} IY=${hex(z.IY)} SP=${hex(z.SP)} PC=${hex(z.PC)}`);
+    out(`AF'=${hex(z.AF_alt)} BC'=${hex(z.BC_alt)} DE'=${hex(z.DE_alt)} HL'=${hex(z.HL_alt)} I=${hex(z.I, 2)} R=${hex(z.R, 2)} IM=${z.IM} IFF1=${z.iff1} IFF2=${z.iff2} WZ=${hex(z.WZ)} HALT=${z.halted}`);
+}
+
+function printHexDump(addr, count, reader, base = 16) {
+    if (count <= 0) return;
+    for (let off = 0; off < count; off += 16) {
+        const lineN = Math.min(16, count - off);
+        const bytes = [];
+        let ascii = '';
+        for (let i = 0; i < lineN; i++) {
+            const v = reader(addr + off + i) & 0xFF;
+            bytes.push(hex(v, 2));
+            ascii += v >= 0x20 && v <= 0x7E ? String.fromCharCode(v) : '.';
+        }
+        out(`  ${hex(addr + off)} : ${bytes.join(' ').padEnd(47)}  |${ascii}|`);
+    }
+}
+
+function doPoke(lo, hi, values, fill, writer, what) {
+    if (fill) {
+        for (let a = lo; a <= hi; a++) writer(a, values[0]);
+        out(`[${what}] ${hi - lo + 1} octet(s) à ${hex(values[0], 2)} dans ${hex(lo)}-${hex(hi)}`);
+    } else {
+        for (let i = 0; i < values.length; i++) writer((lo + i) & 0xFFFF, values[i]);
+        const end = (lo + values.length - 1) & 0xFFFF;
+        out(`[${what}] ${values.length} octet(s) écrit(s) en ${hex(lo)}${values.length > 1 ? '-' + hex(end) : ''}`);
+    }
+}
+
+function printAsicRam(addr, count) {
+    if (addr < 0 || addr + count > 0x3000) fail(`--asic-ram : plage ${hex(addr)}:${count} hors de l'espace ASIC (0000-2FFF)`);
+    out(`[asic-ram] ${hex(addr)}:${count} octet(s)`);
+    printHexDump(addr, count, (o) => ASIC_Manager.read(o));
+}
+
+function listSprites() {
+    out('[sprites] 16 sprites ASIC :');
+    for (let i = 0; i < PriManager.id.length; i++) {
+        const s = PriManager.id[i];
+        const actif = s.magX !== 0 && s.magY !== 0;
+        const sx = s.magX === 1 ? 1 : s.magX === 2 ? 2 : s.magX === 3 ? 4 : 0;
+        const sy = s.magY === 1 ? 1 : s.magY === 2 ? 2 : s.magY === 3 ? 4 : 0;
+        out(`  #${String(i).padStart(2)} ${actif ? 'actif  ' : 'inactif'} x=${hex(s.x)} y=${hex(s.y)} magX=${s.magX} magY=${s.magY} taille=${16 * sx}x${16 * sy}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Disquettes : création, catalogue, écriture de fichiers, export .dsk
+// ---------------------------------------------------------------------------
+
+const DSK_SECTOR_SIZE = 512;
+const DSK_TRACKS = 40;
+const DSK_SIDES = 1;
+const DSK_SECTORS_PER_TRACK = 9;
+const DSK_BLOCK_SIZE = 1024;
+const DSK_TOTAL_BLOCKS = DSK_TRACKS * DSK_SIDES * DSK_SECTORS_PER_TRACK / 2; // 180 blocs de 1 Ko
+
+function makeBlankDisk() {
+    const disk = {
+        creatorName: 'cpc-pilote          ',
+        numTracks: DSK_TRACKS,
+        numSides: DSK_SIDES,
+        trackData: [],
+    };
+    for (let t = 0; t < DSK_TRACKS; t++) {
+        disk.trackData[t] = [];
+        const track = {
+            trackNumber: t,
+            sideNumber: 0,
+            sectorSize: 2,
+            numSectors: DSK_SECTORS_PER_TRACK,
+            gap3Length: 78,
+            filler: 0xE5,
+            sectors: [],
+        };
+        for (let s = 0; s < DSK_SECTORS_PER_TRACK; s++) {
+            track.sectors.push({
+                readOffset: 0,
+                trackId: t,
+                sideId: 0,
+                id: 0xC1 + s,
+                size: 2,
+                st1: 0,
+                st2: 0,
+                data: [new Uint8Array(DSK_SECTOR_SIZE).fill(0xE5)],
+            });
+        }
+        disk.trackData[t][0] = track;
+    }
+    return disk;
+}
+
+/** Sérialise un disque parsé en fichier DSK (format standard si homogène, sinon étendu). */
+function serializeDisk(disk) {
+    if (!disk || !Array.isArray(disk.trackData)) fail('disquette invalide');
+    const nT = disk.numTracks;
+    const nS = disk.numSides;
+    const blocks = [];
+    let uniform = true;
+    let uniformSectors = null;
+    let uniformGap = null;
+    let uniformFiller = null;
+    let uniformSize = null;
+    for (let t = 0; t < nT; t++) {
+        for (let s = 0; s < nS; s++) {
+            const tr = disk.trackData[t] && disk.trackData[t][s];
+            if (!tr) { blocks.push(null); uniform = false; continue; }
+            const n = tr.sectors.length;
+            const dataOffset = n > 29 ? 512 : 256;
+            let dataLen = 0;
+            for (const sec of tr.sectors) dataLen += sec.data.reduce((a, d) => a + d.length, 0);
+            const rawSize = dataOffset + dataLen;
+            const padded = Math.ceil(rawSize / 256) * 256;
+            const buf = new Uint8Array(padded);
+            buf.set(Buffer.from('Track-Info\r\n', 'latin1'), 0);
+            buf[16] = t & 0xFF;
+            buf[17] = s & 0xFF;
+            buf[18] = 0;
+            buf[19] = 0;
+            buf[20] = tr.sectorSize !== undefined ? tr.sectorSize : (tr.sectors[0] ? tr.sectors[0].size : 2);
+            buf[21] = n;
+            buf[22] = tr.gap3Length & 0xFF;
+            buf[23] = tr.filler & 0xFF;
+            let off = dataOffset;
+            for (let i = 0; i < n; i++) {
+                const sec = tr.sectors[i];
+                const dOff = 24 + i * 8;
+                buf[dOff] = sec.trackId & 0xFF;
+                buf[dOff + 1] = sec.sideId & 0xFF;
+                buf[dOff + 2] = sec.id & 0xFF;
+                buf[dOff + 3] = sec.size & 0xFF;
+                buf[dOff + 4] = sec.st1 & 0xFF;
+                buf[dOff + 5] = sec.st2 & 0xFF;
+                const declared = sec.data.reduce((a, d) => a + d.length, 0);
+                buf[dOff + 6] = (declared >>> 8) & 0xFF;
+                buf[dOff + 7] = declared & 0xFF;
+                for (const copy of sec.data) {
+                    buf.set(copy, off);
+                    off += copy.length;
+                }
+            }
+            blocks.push({ buf, rawSize, padded });
+            if (!uniformSectors) uniformSectors = n;
+            if (n !== uniformSectors) uniform = false;
+            if (uniformGap === null) uniformGap = tr.gap3Length;
+            if (uniformFiller === null) uniformFiller = tr.filler;
+            if (uniformSize === null) uniformSize = tr.sectors[0] ? tr.sectors[0].size : 2;
+            if (tr.gap3Length !== uniformGap || tr.filler !== uniformFiller) uniform = false;
+            for (const sec of tr.sectors) {
+                if (sec.size !== uniformSize || sec.data.length !== 1 || sec.data[0].length !== (128 << sec.size)) uniform = false;
+            }
+        }
+    }
+    if (uniform && blocks.length && blocks.every((b) => b && b.rawSize === blocks[0].rawSize)) {
+        const trackSize = blocks[0].rawSize;
+        const total = 256 + blocks.length * trackSize;
+        const out = new Uint8Array(total);
+        out.set(Buffer.from('MV - CPCEMU Disk-File\r\nDisk-Info\r\n', 'latin1'), 0);
+        out[48] = nT;
+        out[49] = nS;
+        out[50] = trackSize & 0xFF;
+        out[51] = (trackSize >>> 8) & 0xFF;
+        let off = 256;
+        for (const b of blocks) {
+            out.set(b.buf.subarray(0, trackSize), off);
+            off += trackSize;
+        }
+        return out;
+    }
+    // Format étendu : table de taille par piste en octet (unités de 256).
+    const totalTracks = nT * nS;
+    let total = 256;
+    for (const b of blocks) total += b ? b.padded : 0;
+    const out = new Uint8Array(total);
+    out.set(Buffer.from('EXTENDED CPC DSK File\r\nDisk-Info\r\n', 'latin1'), 0);
+    out[48] = nT;
+    out[49] = nS;
+    for (let i = 0; i < totalTracks; i++) {
+        const b = blocks[i];
+        out[52 + i] = b ? Math.ceil(b.padded / 256) & 0xFF : 0;
+    }
+    let off = 256;
+    for (const b of blocks) {
+        if (!b) continue;
+        out.set(b.buf, off);
+        off += b.padded;
+    }
+    return out;
+}
+
+/** Secteurs de la disquette en ordre logique (piste, face, numéro de secteur croissant). */
+function diskLinearSectors(disk) {
+    const list = [];
+    for (let t = 0; t < disk.numTracks; t++) {
+        for (let s = 0; s < disk.numSides; s++) {
+            const tr = disk.trackData[t] && disk.trackData[t][s];
+            if (!tr || !Array.isArray(tr.sectors)) continue;
+            const sorted = tr.sectors.slice().sort((a, b) => (a.id & 0x3F) - (b.id & 0x3F) || a.id - b.id);
+            for (const sec of sorted) list.push(sec);
+        }
+    }
+    return list;
+}
+
+function diskDirBytes(disk) {
+    const sectors = diskLinearSectors(disk);
+    if (sectors.length < 4) fail('disquette non formatée : secteur de répertoire manquant');
+    const dir = new Uint8Array(2048);
+    for (let i = 0; i < 4; i++) {
+        const d = sectors[i].data && sectors[i].data[0];
+        if (!d || d.length < 512) fail('secteur de répertoire invalide');
+        dir.set(d.subarray(0, 512), i * 512);
+    }
+    return { dir, sectors };
+}
+
+function parseDosName(raw) {
+    let s = String(raw).trim().toUpperCase();
+    let base = s, ext = '';
+    const dot = s.lastIndexOf('.');
+    if (dot >= 0) { base = s.slice(0, dot); ext = s.slice(dot + 1); }
+    base = base.replace(/\s+/g, ' ').trim();
+    ext = ext.trim();
+    if (base.length === 0 || base.length > 8) fail(`nom de fichier invalide « ${raw} » (1 à 8 caractères avant le point)`);
+    if (ext.length > 3) fail(`extension invalide « ${raw} » (3 caractères max)`);
+    if (!/^[A-Z0-9$#@!%&'()\-{}^_`~ ]+$/.test(base) || !/^[A-Z0-9$#@!%&'()\-{}^_`~ ]*$/.test(ext)) {
+        fail(`nom de fichier invalide « ${raw} »`);
+    }
+    return { base: base.padEnd(8, ' '), ext: ext.padEnd(3, ' '), display: `${base}.${ext || ''}`.replace(/\.$/, '') };
+}
+
+function entryName(entry) {
+    const base = Buffer.from(entry.slice(1, 9)).toString('latin1').replace(/\0/g, ' ');
+    const ext = Buffer.from(entry.slice(9, 12)).toString('latin1').replace(/\0/g, ' ');
+    return `${base.trim()}.${ext.trim()}`.replace(/\.$/, '');
+}
+
+function listDiskFiles(disk) {
+    const { dir } = diskDirBytes(disk);
+    const files = [];
+    const seen = new Map();
+    for (let e = 0; e < 64; e++) {
+        const en = dir.subarray(e * 32, e * 32 + 32);
+        if (en[0] === 0xE5) continue;
+        const user = en[0];
+        if (user > 15) continue;
+        const base = Buffer.from(en.slice(1, 9)).toString('latin1').replace(/\0/g, ' ').trim();
+        const ext = Buffer.from(en.slice(9, 12)).toString('latin1').replace(/\0/g, ' ').trim();
+        if (!/^[A-Z0-9(*+][A-Z0-9 .\-_()+!*&$#@%']*$/.test(base)) continue;
+        if (ext && !/^[A-Z0-9$#@!%&'()\-{}^_`~ ]*$/.test(ext)) continue;
+        const recs = en[15];
+        if (recs > 128) continue;
+        let validBlocks = true;
+        for (let i = 16; i < 32; i++) {
+            const b = en[i];
+            if (b !== 0 && (b < 2 || b >= DSK_TOTAL_BLOCKS)) { validBlocks = false; break; }
+        }
+        if (!validBlocks) continue;
+        const key = `${en[1] !== undefined ? 'x' : ''}${base}.${ext}`;
+        const prev = seen.get(key);
+        const size = recs * 128;
+        if (prev) prev.size += size;
+        else {
+            const item = { name: `${base}${ext ? '.' + ext : ''}`, base, ext, size, extents: 1 };
+            seen.set(key, item);
+            files.push(item);
+        }
+    }
+    return files;
+}
+
+function doDskNew(file, driveName) {
+    const full = path.resolve(process.cwd(), file);
+    if (fs.existsSync(full)) fail(`--dsk-new : ${file} existe déjà (supprimez-le ou choisissez un autre nom)`);
+    const disk = makeBlankDisk();
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, serializeDisk(disk));
+    const drive = driveName === 'B' ? Floppy_Drive_B : Floppy_Drive_A;
+    drive.diskImage = disk;
+    drive.fileName = path.basename(full);
+    drive.MediaIn = true;
+    drive.ready = true;
+    drive.trackId = 0;
+    drive.currentSectorIdx = 0;
+    drive.isDirty = false;
+    if (drive === Floppy_Drive_B) Floppy_Drive_B.ready = true;
+    log(`[dsk-new] ${file} (40 pistes, 9 secteurs de 512 octets, 180 Ko) → lecteur ${driveName}`);
+}
+
+function driveForLetter(letter) {
+    return letter === 'B' ? Floppy_Drive_B : Floppy_Drive_A;
+}
+
+function doDskList(letter) {
+    const drive = driveForLetter(letter);
+    if (!drive.diskImage || !drive.MediaIn) { out(`[dsk-list] lecteur ${letter} : aucune disquette`); return; }
+    const files = listDiskFiles(drive.diskImage);
+    out(`[dsk-list] lecteur ${letter} (${drive.fileName}) : ${files.length} fichier(s)`);
+    for (const f of files) out(`  ${f.name.padEnd(12)} ${String(f.size).padStart(6)} octets`);
+}
+
+function doDskSave(file, letter) {
+    const drive = driveForLetter(letter);
+    if (!drive.diskImage || !drive.MediaIn || !drive.diskImage.trackData) fail(`--dsk-save : aucune disquette dans le lecteur ${letter}`);
+    const full = path.resolve(process.cwd(), file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    const data = serializeDisk(drive.diskImage);
+    fs.writeFileSync(full, data);
+    out(`[dsk-save] ${file} — lecteur ${letter}, ${data.length} octets`);
+}
+
+function buildAmsdosHeader(base, ext, addr, length, type = 2) {
+    const h = new Uint8Array(128);
+    h[0] = 0;
+    for (let i = 0; i < 8; i++) h[1 + i] = base.charCodeAt(i) & 0xFF;
+    for (let i = 0; i < 3; i++) h[9 + i] = ext.charCodeAt(i) & 0xFF;
+    h[16] = 0;
+    h[17] = 0;
+    h[18] = type;
+    h[19] = length & 0xFF;
+    h[20] = (length >>> 8) & 0xFF;
+    h[21] = addr & 0xFF;
+    h[22] = (addr >>> 8) & 0xFF;
+    h[23] = 0xFF;
+    h[24] = length & 0xFF;
+    h[25] = (length >>> 8) & 0xFF;
+    h[26] = addr & 0xFF;
+    h[27] = (addr >>> 8) & 0xFF;
+    h[64] = length & 0xFF;
+    h[65] = (length >>> 8) & 0xFF;
+    h[66] = (length >>> 16) & 0xFF;
+    let sum = 0;
+    for (let i = 0; i < 67; i++) sum = (sum + h[i]) & 0xFFFF;
+    h[67] = sum & 0xFF;
+    h[68] = (sum >>> 8) & 0xFF;
+    return h;
+}
+
+function doDskPut(letter, rawName, addr, length, withHeader = false) {
+    const drive = driveForLetter(letter);
+    if (!drive.diskImage || !drive.MediaIn) fail(`--dsk-put : aucune disquette dans le lecteur ${letter}`);
+    const disk = drive.diskImage;
+    const { base, ext, display } = parseDosName(rawName);
+    const headerBytes = withHeader ? buildAmsdosHeader(base, ext, addr, length, 2) : null;
+    const totalLength = length + (headerBytes ? 128 : 0);
+    const { dir, sectors } = diskDirBytes(disk);
+    const used = new Set();
+    const freeEntries = [];
+    for (let e = 0; e < 64; e++) {
+        const en = dir.subarray(e * 32, e * 32 + 32);
+        if (en[0] === 0xE5) { freeEntries.push(e); continue; }
+        const enBase = Buffer.from(en.slice(1, 9)).toString('latin1');
+        const enExt = Buffer.from(en.slice(9, 12)).toString('latin1');
+        // Un fichier du même nom est écrasé : on libère ses blocs.
+        if (enBase.padEnd(8, ' ') === base && enExt.padEnd(3, ' ') === ext) {
+            en.fill(0xE5);
+            freeEntries.push(e);
+            continue;
+        }
+        for (let i = 16; i < 32; i++) if (en[i] !== 0) used.add(en[i]);
+    }
+    freeEntries.sort((a, b) => a - b);
+    const blocksNeeded = Math.ceil(totalLength / DSK_BLOCK_SIZE);
+    const extentsNeeded = Math.ceil(blocksNeeded / 16);
+    if (extentsNeeded > freeEntries.length) fail(`--dsk-put : pas assez d'entrées de répertoire libres (${freeEntries.length} pour ${extentsNeeded})`);
+    const freeBlocks = [];
+    for (let b = 2; b < DSK_TOTAL_BLOCKS; b++) if (!used.has(b)) freeBlocks.push(b);
+    if (blocksNeeded > freeBlocks.length) fail(`--dsk-put : pas assez de place sur la disquette (${blocksNeeded} blocs nécessaires, ${freeBlocks.length} libres)`);
+    const allocated = freeBlocks.slice(0, blocksNeeded);
+    // Écrit les données dans les blocs alloués (1 Ko = 2 secteurs de 512 octets).
+    for (let bi = 0; bi < blocksNeeded; bi++) {
+        const block = allocated[bi];
+        const sec0 = sectors[block * 2];
+        const sec1 = sectors[block * 2 + 1];
+        if (!sec0 || !sec1 || !sec0.data[0] || !sec1.data[0]) fail(`--dsk-put : bloc ${block} absent de la disquette`);
+        for (let k = 0; k < 1024; k++) {
+            const pos = bi * 1024 + k;
+            let v = 0x00;
+            if (pos < totalLength) {
+                if (headerBytes && pos < 128) v = headerBytes[pos];
+                else v = read8((addr + pos - (headerBytes ? 128 : 0)) & 0xFFFF);
+            }
+            const sec = k < 512 ? sec0 : sec1;
+            sec.data[0][k & 511] = v;
+        }
+    }
+    // Entrées de répertoire : un extent = 16 blocs max, 128 enregistrements de 128 octets.
+    for (let e = 0; e < extentsNeeded; e++) {
+        const slot = freeEntries[e];
+        const en = dir.subarray(slot * 32, slot * 32 + 32);
+        en.fill(0);
+        en[0] = 0;
+        for (let i = 0; i < 8; i++) en[1 + i] = base.charCodeAt(i);
+        for (let i = 0; i < 3; i++) en[9 + i] = ext.charCodeAt(i);
+        en[12] = e;
+        en[13] = 0;
+        en[14] = 0;
+        const chunkBlocks = allocated.slice(e * 16, e * 16 + 16);
+        const chunkBytes = Math.max(0, Math.min(16384, totalLength - e * 16384));
+        en[15] = Math.min(128, Math.ceil(chunkBytes / 128));
+        for (let i = 0; i < chunkBlocks.length; i++) en[16 + i] = chunkBlocks[i];
+    }
+    for (let i = 0; i < 4; i++) sectors[i].data[0].set(dir.subarray(i * 512, i * 512 + 512));
+    drive.isDirty = true;
+    log(`[dsk-put] ${display} : ${length} octets depuis ${hex(addr)}${headerBytes ? ' + en-tête AMSDOS' : ''} → lecteur ${letter} (${blocksNeeded} bloc(s))`);
+}
+
+// ---------------------------------------------------------------------------
+//  Captures : PPM/PNG, sprites, audio WAV
+// ---------------------------------------------------------------------------
+
+function argbComponents(v) {
+    return [v & 255, (v >>> 8) & 255, (v >>> 16) & 255];
+}
+
+function writePPM(file, w, h, rgb) {
+    const header = Buffer.from(`P6\n${w} ${h}\n255\n`);
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(file, Buffer.concat([header, rgb]));
+}
+
+let CRC32_TABLE = null;
+function crc32(buf) {
+    if (!CRC32_TABLE) {
+        CRC32_TABLE = new Uint32Array(256);
+        for (let n = 0; n < 256; n++) {
+            let c = n;
+            for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+            CRC32_TABLE[n] = c >>> 0;
+        }
+    }
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function pngChunk(type, data) {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const t = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+}
+
+function writePNG(file, w, h, rgb) {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; // 8 bits par canal
+    ihdr[9] = 2; // RGB
+    ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    const raw = Buffer.alloc(h * (1 + w * 3));
+    for (let y = 0; y < h; y++) {
+        const o = y * (1 + w * 3);
+        raw[o] = 0; // filtre None
+        rgb.copy(raw, o + 1, y * w * 3, (y + 1) * w * 3);
+    }
+    const png = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+        pngChunk('IHDR', ihdr),
+        pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+        pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(file, png);
+}
+
+function saveScreenshot(file, crop) {
+    const buf = Video_Hardware.pixelBuffer32;
+    const stride = Video_Hardware.width;
+    const fullW = Video_Hardware.width - 15; // colonnes 15..782 = 768 px visibles
+    const fullH = Video_Hardware.height;
+
+    let x = 0, y = 0, w = fullW, h = fullH;
+    if (crop) {
+        x = crop.x; y = crop.y; w = crop.w; h = crop.h;
+        if (w <= 0 || h <= 0) fail(`--screenshot : dimensions invalides ${w}x${h}`);
+        if (x < 0 || y < 0 || x + w > fullW || y + h > fullH) {
+            fail(`--screenshot : zone ${x},${y},${w},${h} hors de l'écran ${fullW}x${fullH}`);
+        }
+    }
+
+    const rgb = Buffer.alloc(w * h * 3);
+    for (let j = 0; j < h; j++) {
+        for (let i = 0; i < w; i++) {
+            const v = buf[(y + j) * stride + (x + i + 15)];
+            const o = (j * w + i) * 3;
+            rgb[o] = v & 255;
+            rgb[o + 1] = (v >>> 8) & 255;
+            rgb[o + 2] = (v >>> 16) & 255;
+        }
+    }
+    if (/\.png$/i.test(file)) {
+        writePNG(file, w, h, rgb);
+        out(`[screenshot] ${file} (${w}x${h}, PNG)`);
+    } else {
+        writePPM(file, w, h, rgb);
+        out(`[screenshot] ${file} (${w}x${h}, PPM)`);
+    }
+}
+
+function saveSprites(prefix) {
+    const pal = Video_Hardware.hwPalette;
+    const active = [];
+    const report = [];
+
+    for (let i = 0; i < PriManager.id.length; i++) {
+        const s = PriManager.id[i];
+        if (!s.magX || !s.magY) continue;
+        active.push(i);
+
+        const sx = s.magX === 1 ? 1 : s.magX === 2 ? 2 : 4;
+        const sy = s.magY === 1 ? 1 : s.magY === 2 ? 2 : 4;
+        const w = 16 * sx, h = 16 * sy;
+
+        report.push(`# Sprite ${i} : x=${s.x} y=${s.y} magX=${s.magX} (x${sx}) magY=${s.magY} (x${sy})`);
+        for (let row = 0; row < 16; row++) {
+            let line = '';
+            for (let col = 0; col < 16; col++) {
+                const pen = s.priBuffer[row * 16 + col] & 0x0F;
+                line += pen === 0 ? '.' : '0123456789ABCDEF'[pen];
+            }
+            report.push(line);
+        }
+        report.push('');
+
+        const rgb = Buffer.alloc(w * h * 3);
+        for (let row = 0; row < 16; row++) {
+            for (let col = 0; col < 16; col++) {
+                const pen = s.priBuffer[row * 16 + col] & 0x0F;
+                if (pen === 0) continue; // transparent -> noir
+                const [r, g, b] = argbComponents(pal[16 + pen]);
+                for (let dy = 0; dy < sy; dy++) {
+                    for (let dx = 0; dx < sx; dx++) {
+                        const o = ((row * sy + dy) * w + (col * sx + dx)) * 3;
+                        rgb[o] = r; rgb[o + 1] = g; rgb[o + 2] = b;
+                    }
+                }
+            }
+        }
+        const file = `${prefix}-sprite${i}.ppm`;
+        writePPM(file, w, h, rgb);
+    }
+
+    fs.mkdirSync(path.dirname(path.resolve(`${prefix}.txt`)), { recursive: true });
+    const header = active.length
+        ? `# ${active.length} sprite(s) ASIC actif(s) — ${new Date().toISOString()}\n\n`
+        : `# aucun sprite ASIC actif — ${new Date().toISOString()}\n`;
+    fs.writeFileSync(`${prefix}.txt`, header + report.join('\n') + '\n');
+
+    out(`[sprites] ${prefix}.txt`
+        + (active.length ? ` + ${active.length} image(s) ${prefix}-spriteN.ppm` : ' (aucun sprite ASIC actif)'));
+}
+
+function saveAudio(file, seconds) {
+    if (seconds <= 0) fail('--audio : durée invalide');
+    const SR = 44100;
+    const samples = []; // flottants entrelacés L/R
+    let total = 0;
+
+    // Branche Audio_Output sur un faux nœud AudioWorklet pour capter les
+    // échantillons au lieu de les envoyer à un haut-parleur.
+    const saved = {
+        isInitialized: Audio_Output.isInitialized,
+        node: Audio_Output.audioWorkletNode,
+        queue: Audio_Output._queue,
+        thr: Audio_Output._smpThr,
+        k: Audio_Output.k,
+        stereo: Audio_Output.stereo,
+        sound: Config_Manager.soundEnabled,
+    };
+
+    Audio_Output.isInitialized = true;
+    Audio_Output._smpThr = 1_000_000 / SR;
+    Audio_Output._queue = new Float32Array(Audio_Output._FLUSH_SIZE);
+    Audio_Output._qIdx = 0;
+    Audio_Output._smpAcc = 0;
+    Audio_Output._mixL = Audio_Output._mixR = 0;
+    Audio_Output.stereo = false;
+    Audio_Output.k = typeof Config_Manager.volume === 'number' ? Config_Manager.volume : 0.75;
+    Audio_Output.audioWorkletNode = {
+        port: {
+            postMessage(msg) {
+                if (msg && msg.type === 1 && msg.data) {
+                    for (let i = 0; i < msg.data.length; i++) samples.push(msg.data[i]);
+                    total += msg.data.length;
+                }
+            },
+        },
+    };
+    Audio_Output.reset();
+    Config_Manager.soundEnabled = true;
+
+    try {
+        runTicks(Math.round(seconds * TICKS_PER_SECOND));
+        // Vide le reste du tampon de sortie (non encore envoyé au worklet).
+        if (Audio_Output._qIdx > 0) {
+            for (let i = 0; i < Audio_Output._qIdx; i++) samples.push(Audio_Output._queue[i]);
+            total += Audio_Output._qIdx;
+        }
+    } finally {
+        Config_Manager.soundEnabled = saved.sound;
+        Audio_Output.isInitialized = saved.isInitialized;
+        Audio_Output.audioWorkletNode = saved.node;
+        Audio_Output._queue = saved.queue;
+        Audio_Output._smpThr = saved.thr;
+        Audio_Output.k = saved.k;
+        Audio_Output.stereo = saved.stereo;
+        Audio_Output.reset();
+    }
+
+    const frames = Math.floor(total / 2);
+    const dataBytes = frames * 4; // 16 bits, 2 canaux
+    const wav = Buffer.alloc(44 + dataBytes);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(36 + dataBytes, 4);
+    wav.write('WAVE', 8);
+    wav.write('fmt ', 12);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);      // PCM
+    wav.writeUInt16LE(2, 22);      // stéréo
+    wav.writeUInt32LE(SR, 24);
+    wav.writeUInt32LE(SR * 4, 28); // octets par seconde
+    wav.writeUInt16LE(4, 32);      // alignement
+    wav.writeUInt16LE(16, 34);     // bits par échantillon
+    wav.write('data', 36);
+    wav.writeUInt32LE(dataBytes, 40);
+
+    let peak = 0;
+    for (let i = 0; i < frames; i++) {
+        let l = samples[i * 2] || 0;
+        let r = samples[i * 2 + 1] || 0;
+        peak = Math.max(peak, Math.abs(l), Math.abs(r));
+        l = Math.max(-1, Math.min(1, l));
+        r = Math.max(-1, Math.min(1, r));
+        wav.writeInt16LE(Math.round(l * 32767), 44 + i * 4);
+        wav.writeInt16LE(Math.round(r * 32767), 44 + i * 4 + 2);
+    }
+
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(file, wav);
+    out(`[audio] ${file} — ${frames} trames, ${(frames / SR).toFixed(2)} s à ${SR} Hz, crête ${(20 * Math.log10(peak || 1e-9)).toFixed(1)} dBFS`);
+}
+
+function saveYm(file, seconds) {
+    if (seconds <= 0) fail('--ym : durée invalide');
+    const frames = Math.max(1, Math.round(seconds * 50));
+    const FRAME_TICKS = 20000; // 1/50 s à 1 MHz
+    const regs = new Uint8Array(frames * 16);
+    for (let f = 0; f < frames; f++) {
+        runTicks(FRAME_TICKS);
+        const o = f * 16;
+        for (let r = 0; r < 14; r++) regs[o + r] = PSG_Sound_AY38910.Regs_Main[r] & 0xFF;
+    }
+    const head = Buffer.alloc(34);
+    head.write('YM5!', 0, 'ascii');
+    head.write('LeOnArD!', 4, 'ascii');
+    head.writeUInt32BE(frames, 12);
+    head.writeUInt32BE(0, 16);          // attributs : non entrelacé
+    head.writeUInt16BE(0, 20);          // pas de digidrum
+    head.writeUInt32BE(1000000, 22);    // horloge AY du CPC (1 MHz)
+    head.writeUInt16BE(50, 26);         // cadence des trames
+    head.writeUInt32BE(0, 28);          // boucle au début
+    head.writeUInt16BE(0, 32);          // données supplémentaires
+    const meta = Buffer.from('cpc-pilote\0cpc-pilote\0Genere par cpc-pilote.mjs\0', 'latin1');
+    const end = Buffer.from('End!', 'ascii');
+    const outBuf = Buffer.concat([head, meta, Buffer.from(regs), end]);
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(file, outBuf);
+    out(`[ym] ${file} — ${frames} trames à 50 Hz (${(frames / 50).toFixed(2)} s), YM5, horloge 1 MHz`);
+}
+
+function saveSna(file) {
+    const data = SNA_Parser.saveFile();
+    if (!data) fail('sauvegarde SNA impossible');
+    fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+    fs.writeFileSync(file, data);
+    out(`[save] ${file} (${data.length} octets)`);
+}
+
+function loadSna(file) {
+    const full = path.resolve(process.cwd(), file);
+    if (!fs.existsSync(full)) fail(`snapshot introuvable : ${full}`);
+    if (Floppy_Drive_A.ledElement) Floppy_Drive_A.ledElement = stubEl();
+    SNA_Parser.parseFile(new Uint8Array(fs.readFileSync(full)));
+    applyMachineType(Machine_Type);
+    if (Machine_Type >= 4 && CRTC_Manager.P) CRTC_Manager.P(CRTC_Type3);
+    out(`[load] ${file} — PC=${hex(CPU_Z80.regPC)} machine=${Machine_Type} T=${Emulator_Core.tStates}`);
+}
+
+// ---------------------------------------------------------------------------
+//  CPC virtuel dans un fichier : sérialisation de toute la machine
+// ---------------------------------------------------------------------------
+
+const STATE_MAGIC = 'CPCSTATE1\n';
+const STATE_FORMAT = 'cpc-pilote-state';
+const STATE_VERSION = 1;
+const TA_CLASSES = {
+    Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array,
+};
+
+/** Encode une valeur JS (tableau typé en base64, objets simples récursifs). */
+function encodeValue(v, seen = new Set()) {
+    if (v === null || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string') return v;
+    if (typeof v !== 'object') return null;
+    if (ArrayBuffer.isView(v)) {
+        if (!TA_CLASSES[v.constructor.name]) return null;
+        return {
+            __ta: v.constructor.name,
+            d: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64'),
+        };
+    }
+    if (seen.has(v)) return null;
+    seen.add(v);
+    try {
+        if (Array.isArray(v)) {
+            return v.map((x) => (typeof x === 'function' || typeof x === 'undefined' ? null : encodeValue(x, seen)));
+        }
+        const proto = Object.getPrototypeOf(v);
+        if (proto !== Object.prototype && proto !== null) return null;
+        const out = {};
+        for (const k of Object.keys(v)) {
+            const x = v[k];
+            if (typeof x === 'function' || typeof x === 'undefined') continue;
+            out[k] = encodeValue(x, seen);
+        }
+        return out;
+    } finally {
+        seen.delete(v);
+    }
+}
+
+/** Décode récursivement un état : reconstruit les tableaux typés. */
+function decodeValue(v) {
+    if (Array.isArray(v)) return v.map(decodeValue);
+    if (v && typeof v === 'object') {
+        if (typeof v.__ta === 'string') {
+            const C = TA_CLASSES[v.__ta];
+            if (!C) fail(`type de tableau inconnu dans l'état : ${v.__ta}`);
+            const buf = Buffer.from(v.d, 'base64');
+            const tmp = new C(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / C.BYTES_PER_ELEMENT));
+            const out = new C(tmp.length);
+            out.set(tmp);
+            return out;
+        }
+        const out = {};
+        for (const k of Object.keys(v)) out[k] = decodeValue(v[k]);
+        return out;
+    }
+    return v;
+}
+
+/** Capture les champs de données d'un objet (liens et fonctions exclus). */
+function captureFields(obj, skip = []) {
+    const out = {};
+    for (const k of Object.keys(obj)) {
+        if (skip.includes(k)) continue;
+        const v = obj[k];
+        if (typeof v === 'function' || typeof v === 'undefined') continue;
+        if (Array.isArray(v) && v.some((x) => typeof x === 'function')) continue;
+        out[k] = encodeValue(v);
+    }
+    return out;
+}
+
+/** Réinjecte des champs capturés dans l'objet vivant, en préservant ses liens. */
+function restoreValue(cur, val) {
+    if (val === null || typeof val !== 'object') return val;
+    if (ArrayBuffer.isView(val)) {
+        if (ArrayBuffer.isView(cur) && cur.constructor === val.constructor && cur.length === val.length) {
+            cur.set(val);
+            return cur;
+        }
+        return val;
+    }
+    if (Array.isArray(val)) {
+        if (!Array.isArray(cur)) return val;
+        cur.length = val.length;
+        for (let i = 0; i < val.length; i++) cur[i] = restoreValue(cur[i], val[i]);
+        return cur;
+    }
+    if (!cur || typeof cur !== 'object' || ArrayBuffer.isView(cur) || Array.isArray(cur)) return val;
+    for (const k of Object.keys(val)) cur[k] = restoreValue(cur[k], val[k]);
+    return cur;
+}
+
+function applyFields(target, data) {
+    if (!data || typeof data !== 'object') return;
+    for (const k of Object.keys(data)) target[k] = restoreValue(target[k], data[k]);
+}
+
+function captureRom() {
+    const m = ROM_Manager;
+    return {
+        lowerRom: [...m.lowerRom.entries()].map(([slot, data]) => [slot, encodeValue(data)]),
+        upperRoms: encodeValue(m.upperRoms),
+        currentLowerRom: encodeValue(m.currentLowerRom),
+        currentUpperRom: encodeValue(m.currentUpperRom),
+        selectedUpperRom: m.selectedUpperRom,
+        upperRomEnabled: m.upperRomEnabled,
+        lowerRomEnabled: m.lowerRomEnabled,
+        romMapping: m.romMapping,
+        asicRamEnabled: m.asicRamEnabled,
+        asicRomSelect: m.asicRomSelect,
+        configRegister: m.configRegister,
+    };
+}
+
+function restoreRom(rom) {
+    const m = ROM_Manager;
+    m.lowerRom.clear();
+    for (const [slot, data] of rom.lowerRom || []) m.lowerRom.set(slot, data);
+    for (let i = 0; i < m.upperRoms.length; i++) {
+        m.upperRoms[i] = rom.upperRoms && rom.upperRoms[i] ? rom.upperRoms[i] : null;
+    }
+    m.currentLowerRom = rom.currentLowerRom || null;
+    m.currentUpperRom = rom.currentUpperRom || null;
+    m.selectedUpperRom = rom.selectedUpperRom;
+    m.upperRomEnabled = rom.upperRomEnabled;
+    m.lowerRomEnabled = rom.lowerRomEnabled;
+    m.romMapping = rom.romMapping;
+    m.asicRamEnabled = rom.asicRamEnabled;
+    m.asicRomSelect = rom.asicRomSelect;
+    m.configRegister = rom.configRegister;
+    m.refreshPageTables();
+}
+
+const FDC_STATE_KEYS = [
+    'st0', 'st1', 'st2', 'selectedHead', 'selectedDrive', 'nonDmaMode',
+    'headLoadTime', 'headUnloadTime', 'stepRate', 'bytesToRead', 'fdc_sk',
+    'fdc_mfm', 'fdc_mt', 'debugMessage', 'fdcBufferIndex', 'isDeletedData',
+    'motorOn', 'fdcPhase', 'driveState', 'dataRegister', 'nextByteAt',
+    'seekBusy', 'seekTarget', 'seekBusyUntil', 'gapTicks', 'writeStartTicks',
+    'cmdBuffer', 'resBuffer', 'currentTrackData', 'currentSectorData',
+];
+
+function captureFdc() {
+    const F = Floppy_Controller_FDC;
+    const fields = {};
+    for (const k of FDC_STATE_KEYS) fields[k] = encodeValue(F[k]);
+    let commandKey = null;
+    if (F.fdcCurrentCommand) {
+        for (const k of Object.keys(F)) {
+            if (k !== 'fdcCurrentCommand' && F[k] === F.fdcCurrentCommand) { commandKey = k; break; }
+        }
+    }
+    return { fields, commandKey, activeDrive: F.activeDrive ? F.activeDrive.name : null };
+}
+
+function restoreFdc(fdc) {
+    const F = Floppy_Controller_FDC;
+    applyFields(F, fdc.fields);
+    F.fdcCurrentCommand = fdc.commandKey ? (F[fdc.commandKey] || null) : null;
+    F.activeDrive = fdc.activeDrive === 'driveb' ? Floppy_Drive_B
+        : fdc.activeDrive === 'drivea' ? Floppy_Drive_A : null;
+}
+
+const DRIVE_STATE_KEYS = [
+    'diskImage', 'trackId', 'currentSectorIdx', 'MediaIn', 'ready',
+    'writeProtected', 'activityLed', 'fileName', 'isDirty',
+];
+
+function captureDrive(drive) {
+    const out = {};
+    for (const k of DRIVE_STATE_KEYS) out[k] = encodeValue(drive[k]);
+    return out;
+}
+
+/** Rattache la piste/secteur courants du FDC aux objets de la disquette restaurée. */
+function rebindFdcToDisk() {
+    const F = Floppy_Controller_FDC;
+    const drive = F.activeDrive;
+    const img = drive && drive.diskImage;
+    if (!img || !F.currentTrackData || !Array.isArray(img.trackData)) return;
+    const tr = F.currentTrackData;
+    let found = null;
+    for (const sides of img.trackData) {
+        if (!Array.isArray(sides)) continue;
+        for (const t of sides) {
+            if (t && t.trackNumber === tr.trackNumber && t.sideNumber === tr.sideNumber) { found = t; break; }
+        }
+        if (found) break;
+    }
+    if (!found) return;
+    F.currentTrackData = found;
+    const cs = F.currentSectorData;
+    if (cs && Array.isArray(found.sectors)) {
+        const match = found.sectors.find((s) => s && s.trackId === cs.trackId
+            && s.sideId === cs.sideId && s.id === cs.id && s.readOffset === cs.readOffset);
+        if (match) F.currentSectorData = match;
+    }
+}
+
+function captureKeyboard() {
+    const kb = CPC_INPUT.keyboard;
+    return {
+        matrix: encodeValue(kb.matrix),
+        layout: kb.layout,
+        modifiers: encodeValue(kb.modifiers),
+        pressedPositions: [...kb._pressedPositions.entries()]
+            .map(([code, pos]) => [code, pos.map((p) => ({ line: p.line, bit: p.bit }))]),
+        autoType: encodeValue(CPC_INPUT.autoType.getState()),
+    };
+}
+
+function restoreKeyboard(kb) {
+    const K = CPC_INPUT.keyboard;
+    K.setLayout(kb.layout);
+    K.matrix.set(kb.matrix);
+    for (const name of Object.keys(K.modifiers)) K.modifiers[name] = !!kb.modifiers[name];
+    K._pressedPositions.clear();
+    for (const [code, pos] of kb.pressedPositions || []) {
+        K._pressedPositions.set(code, pos.map((p) => ({ line: p.line, bit: p.bit })));
+    }
+    CPC_INPUT.autoType.setState(kb.autoType);
+}
+
+function captureState(config) {
+    return {
+        format: STATE_FORMAT,
+        version: STATE_VERSION,
+        savedAt: new Date().toISOString(),
+        machine: {
+            rom: config.rom,
+            layout: CPC_INPUT.keyboard.layout,
+            machine: config.machine,
+            cpr: config.cpr || null,
+            joystick: config.joystick !== false,
+            ramKB: config.ramKB || 128,
+        },
+        tStates: Emulator_Core.tStates,
+        cpu: captureFields(CPU_Z80, [
+            '_ga', 'regBuffer', 'r16', 'altBuffer', 'alt16', 'onInstruction', 'trace',
+            'historiquePc', 'historiqueTaille', 'historiqueMasque', 'historiqueIdx', 'historiqueRemplis',
+            'opcodes', 'opcodesCB', 'opcodesED', 'opcodesDDFD', 'opcodesDDFDCB',
+        ]),
+        memory: {
+            ramData: encodeValue(Memory_Manager.ramData),
+            Bank: encodeValue(Memory_Manager.Bank),
+            memoryBanks: encodeValue(Memory_Manager.memoryBanks),
+            bankingRegister: Memory_Manager.bankingRegister,
+        },
+        rom: captureRom(),
+        crtc: captureFields(CRTC_Manager, ['machineType', 'customReadHandler']),
+        palette: captureFields(Palette_Colors, ['machineType', '_crtc', '_dsm', '_vh', '_asic']),
+        video: captureFields(Video_Hardware, [
+            'machineType', '_crtc', '_dsm', '_pri', '_palette', 'canvasCtx', 'imageData', 'monitorPalette',
+        ]),
+        sync: captureFields(Display_Sync_Manager, []),
+        asic: captureFields(ASIC_Manager, ['machineType', '_updateAsicUI']),
+        dma: captureFields(ASIC_DMA_Controller, ['machineType']),
+        pri: captureFields(PriManager, []),
+        psg: captureFields(PSG_Sound_AY38910, ['_bus', '_ppi']),
+        ppi: captureFields(PPI_8255, ['machineType']),
+        fdc: captureFdc(),
+        drives: { A: captureDrive(Floppy_Drive_A), B: captureDrive(Floppy_Drive_B) },
+        keyboard: captureKeyboard(),
+        inputExpansion: captureFields(CPC_INPUT.inputExpansion, []),
+        heldKeys: [...heldKeys.keys()],
+        breakpoints: encodeValue(savedBps),
+    };
+}
+
+function applyState(rawState) {
+    if (!rawState || rawState.format !== STATE_FORMAT || rawState.version !== STATE_VERSION) {
+        fail('fichier d\'état CPC invalide ou version non prise en charge');
+    }
+    const s = decodeValue(rawState);
+    applyFields(Memory_Manager, s.memory);
+    restoreRom(s.rom);
+    applyFields(CRTC_Manager, s.crtc);
+    applyFields(Palette_Colors, s.palette);
+    applyFields(Video_Hardware, s.video);
+    applyFields(Display_Sync_Manager, s.sync);
+    applyFields(ASIC_Manager, s.asic);
+    applyFields(ASIC_DMA_Controller, s.dma);
+    applyFields(PriManager, s.pri);
+    applyFields(PSG_Sound_AY38910, s.psg);
+    applyFields(PPI_8255, s.ppi);
+    restoreFdc(s.fdc);
+    applyFields(Floppy_Drive_A, s.drives.A);
+    applyFields(Floppy_Drive_B, s.drives.B);
+    rebindFdcToDisk();
+    restoreKeyboard(s.keyboard);
+    applyFields(CPC_INPUT.inputExpansion, s.inputExpansion);
+    heldKeys.clear();
+    for (const name of s.heldKeys || []) heldKeys.set(name, resolveKey(name));
+    applyFields(CPU_Z80, s.cpu);
+    Emulator_Core.tStates = s.tStates;
+    Config_Manager.monitorPalette = Video_Hardware.paletteColor;
+    savedBps = Array.isArray(s.breakpoints) ? s.breakpoints : [];
+}
+
+function saveStateFile(file, state) {
+    const json = JSON.stringify(state);
+    const packed = zlib.gzipSync(Buffer.from(json, 'utf8'));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, Buffer.concat([Buffer.from(STATE_MAGIC, 'utf8'), packed]));
+}
+
+function readStateFile(file) {
+    const buf = fs.readFileSync(file);
+    const magic = Buffer.from(STATE_MAGIC, 'utf8');
+    if (buf.length < magic.length || !buf.subarray(0, magic.length).equals(magic)) {
+        fail(`${file} n'est pas un état CPC virtuel (créé par --cpc)`);
+    }
+    try {
+        return JSON.parse(zlib.gunzipSync(buf.subarray(magic.length)).toString('utf8'));
+    } catch (e) {
+        fail(`état CPC illisible (${file}) : ${e.message}`);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Démarrage et déroulé du scénario
+// ---------------------------------------------------------------------------
+
+let stateFilePath = null;
+let loadedState = null;
+let bootConfig = currentConfig();
+
+if (fileOpts.path) {
+    stateFilePath = path.resolve(process.cwd(), fileOpts.path);
+    if (fs.existsSync(stateFilePath) && !fileOpts.forceNew) {
+        loadedState = readStateFile(stateFilePath);
+        bootConfig = normalizeConfig(loadedState.machine);
+        if (explicitMachineOpts.size > 0) {
+            console.error(`[cpc-pilote] options machine ignorées (${[...explicitMachineOpts].join(', ')}) : `
+                + `l'état ${fileOpts.path} fixe déjà la machine.`);
+        }
+    } else if (fileOpts.forceNew && fs.existsSync(stateFilePath)) {
+        loadedState = null;
+    }
+}
+
+boot(bootConfig, { tolerateMissingCart: !!loadedState });
+
+if (loadedState) {
+    applyState(loadedState);
+    const t = Emulator_Core.tStates;
+    log(`[cpc] machine chargée : ${fileOpts.path} — CPC ${bootConfig.machine === 'plus' ? '+' : '6128'}`
+        + ` · ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`);
+} else if (stateFilePath) {
+    log(`[cpc] nouvelle machine : ${fileOpts.path} — CPC ${bootConfig.machine === 'plus' ? '+' : '6128'}`);
+}
+
+for (const action of actions) {
+    switch (action.type) {
+        case 'dsk': {
+            if (!stateFilePath) break; // en mode ponctuel, la disquette est déjà insérée au démarrage
+            const drive = action.drive === 'B' ? Floppy_Drive_B : Floppy_Drive_A;
+            insertDisk(action.file, drive);
+            if (drive === Floppy_Drive_B) Floppy_Drive_B.ready = true;
+            log(`[dsk] lecteur ${action.drive} : ${path.basename(action.file)}`);
+            break;
+        }
+
+        case 'dskNew':
+            doDskNew(action.file, action.drive);
+            break;
+
+        case 'dskList':
+            doDskList(action.drive);
+            break;
+
+        case 'dskSave':
+            doDskSave(action.file, action.drive);
+            break;
+
+        case 'dskPut':
+            doDskPut(action.drive, action.name, action.addr, action.length, action.header);
+            break;
+
+        case 'bpAdd':
+            savedBps.push(action.bp);
+            log(`[bp] ajouté #${savedBps.length - 1} : ${action.bp.label}`);
+            break;
+
+        case 'bpList':
+            if (savedBps.length === 0) out('[bp] aucun point d\'arrêt permanent');
+            else {
+                out(`[bp] ${savedBps.length} point(s) d'arrêt permanent(s) :`);
+                savedBps.forEach((bp, i) => out(`  #${i} ${bp.label}`));
+            }
+            break;
+
+        case 'bpDel': {
+            let removed = 0;
+            for (const idx of [...action.idxs].sort((a, b) => b - a)) {
+                if (idx >= savedBps.length) { console.error(`[cpc-pilote] --bp-del : index ${idx} inexistant`); continue; }
+                savedBps.splice(idx, 1);
+                removed++;
+            }
+            log(`[bp] ${removed} point(s) d'arrêt supprimé(s)`);
+            break;
+        }
+
+        case 'bpClear':
+            savedBps = [];
+            log('[bp] tous les points d\'arrêt permanents supprimés');
+            break;
+
+        case 'jmp': {
+            const old = CPU_Z80.regPC;
+            CPU_Z80.regPC = action.addr;
+            log(`[jmp] PC=${hex(old)} → ${hex(CPU_Z80.regPC)}`);
+            break;
+        }
+
+        case 'regs':
+            printRegs();
+            break;
+
+        case 'setReg': {
+            const old = readReg(action.reg);
+            writeReg(action.reg, action.value);
+            const width = REG_16.includes(action.reg) || REG_ALT16.includes(action.reg) ? 4 : 2;
+            log(`[reg] ${action.reg}=${hex(action.value & (width === 4 ? 0xFFFF : 0xFF), width)} (était ${hex(old, width)})`);
+            break;
+        }
+
+        case 'peek': {
+            if (action.addr + action.count > 0x10000) fail(`--peek : la plage dépasse 64 Ko (${hex(action.addr)}:${action.count})`);
+            out(`[peek] ${hex(action.addr)}:${action.count} octet(s)`);
+            printHexDump(action.addr, action.count, read8);
+            break;
+        }
+
+        case 'poke':
+            doPoke(action.lo, action.hi, action.values, action.fill, (a, v) => ROM_Manager.writeMemory(a, v), 'poke');
+            break;
+
+        case 'asicPeek':
+            printAsicRam(action.addr, action.count);
+            break;
+
+        case 'asicPoke':
+            if (action.fill && action.hi >= 0x3000) fail('--asic-poke : plage hors de l\'espace ASIC');
+            if (!action.fill && action.lo + action.values.length > 0x3000) fail('--asic-poke : plage hors de l\'espace ASIC');
+            doPoke(action.lo, action.hi, action.values, action.fill, (a, v) => ASIC_Manager.write(a, v), 'asic-poke');
+            break;
+
+        case 'spriteList':
+            listSprites();
+            break;
+
+        case 'spriteSet': {
+            const s = PriManager.id[action.index];
+            const changed = [];
+            for (const [k, v] of Object.entries(action.fields)) {
+                if (k === 'x') { s.x = v & 0x3FF; changed.push(`x=${hex(s.x)}`); }
+                else if (k === 'y') { s.y = v & 0x3FF; changed.push(`y=${hex(s.y)}`); }
+                else if (k === 'magx') { s.magX = v & 3; changed.push(`magX=${s.magX}`); }
+                else if (k === 'magy') { s.magY = v & 3; changed.push(`magY=${s.magY}`); }
+            }
+            log(`[sprite] #${action.index} ${changed.join(' ')}`);
+            break;
+        }
+
+        case 'ym':
+            saveYm(path.resolve(process.cwd(), action.file), action.seconds);
+            break;
+
+        case 'run':
+            executeRun(action);
+            break;
+
+        case 'step': {
+            for (let i = 0; i < action.count; i++) CPU_Z80.exec();
+            const ins = Z80Disassembler.decoderUne((a) => read8(a), CPU_Z80.regPC);
+            log(`[step] ${action.count} instruction(s) → PC=${hex(CPU_Z80.regPC)}  ${ins.texte}`);
+            break;
+        }
+
+        case 'type': {
+            CPC_INPUT.keyboard.typeString(action.text);
+            const shown = action.text.replace(/\r/g, '\\r').replace(/\n/g, '\\n');
+            log(`[type] « ${shown} » (${CPC_INPUT.keyboard.isAutotyping() ? 'en file' : 'rien à taper'})`);
+            break;
+        }
+
+        case 'key': {
+            keyTap(action.name, action.holdMs);
+            log(`[key] ${action.name} ${action.holdMs} ms → PC=${hex(CPU_Z80.regPC)}`);
+            break;
+        }
+
+        case 'keydown': {
+            keyDown(action.name);
+            log(`[keydown] ${action.name}`);
+            break;
+        }
+
+        case 'keyup': {
+            keyUp(action.name);
+            log(`[keyup] ${action.name}`);
+            break;
+        }
+
+        case 'dump':
+            dumpState();
+            break;
+
+        case 'disasm': {
+            const addr = action.addr === null ? CPU_Z80.regPC : action.addr;
+            for (const l of Z80Disassembler.desassembler((a) => read8(a), addr, action.count)) {
+                out(`  ${hex(l.adresse)} : ${l.octets.padEnd(11)} ${l.texte}`);
+            }
+            break;
+        }
+
+        case 'screenshot':
+            saveScreenshot(path.resolve(process.cwd(), action.file), action.crop);
+            break;
+
+        case 'sprites':
+            saveSprites(action.prefix);
+            break;
+
+        case 'audio':
+            saveAudio(path.resolve(process.cwd(), action.file), action.seconds);
+            break;
+
+        case 'save':
+            saveSna(path.resolve(process.cwd(), action.file));
+            break;
+
+        case 'load':
+            loadSna(action.file);
+            break;
+
+        case 'restart': {
+            for (const name of [...heldKeys.keys()]) keyUp(name);
+            const keep = [Floppy_Drive_A, Floppy_Drive_B].map((d) => ({
+                diskImage: d.diskImage,
+                fileName: d.fileName,
+                writeProtected: d.writeProtected,
+                MediaIn: d.MediaIn,
+                isDirty: d.isDirty,
+            }));
+            boot(bootConfig, { tolerateMissingCart: !!loadedState });
+            [Floppy_Drive_A, Floppy_Drive_B].forEach((d, i) => {
+                const k = keep[i];
+                if (!k.diskImage) return;
+                d.diskImage = k.diskImage;
+                d.fileName = k.fileName;
+                d.writeProtected = k.writeProtected;
+                d.MediaIn = true;
+                d.ready = true;
+                d.isDirty = k.isDirty;
+            });
+            heldKeys.clear();
+            log('[restart] machine redémarrée');
+            break;
+        }
+    }
+}
+
+if (stateFilePath && !fileOpts.noSave) {
+    saveStateFile(stateFilePath, captureState(bootConfig));
+    const t = Emulator_Core.tStates;
+    log(`[cpc] état enregistré : ${fileOpts.path} — ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`);
+}

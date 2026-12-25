@@ -71,7 +71,8 @@ const VirtualPrinter = {
     /**
      * Renders a completed line of text to the DOM output element,
      * or logs it to the browser console if the DOM element is absent.
-     * Automatically scrolls to the latest line.
+     * Reveals the printer card on the first printed line and automatically
+     * scrolls to the latest line.
      * @param {string} text - Line content to display.
      */
     printLine(text) {
@@ -84,6 +85,10 @@ const VirtualPrinter = {
             );
             return;
         }
+
+        // Reveal the card on the first printed line.
+        const card = this._card();
+        if (card) card.style.display = '';
 
         // The first printed line replaces the waiting state.
         output.querySelector('.printer-idle')?.remove();
@@ -99,10 +104,10 @@ const VirtualPrinter = {
     /**
      * Clears the print buffer and removes all output lines.
      *
-     * The printer card itself stays visible: this button clears the listing,
+     * The card is not hidden by this button: clear() only empties the listing,
      * it does not unplug the device. Hiding it here meant a single mis-click
-     * on « Vider » silently removed the panel, with no way back other than a
-     * reload — and the user had no way to tell that from a missing peripheral.
+     * on the "Vider" button silently removed the panel, with no way back other
+     * than a reload — and the user could not tell it from a missing peripheral.
      */
     clear() {
         this.buffer = "";

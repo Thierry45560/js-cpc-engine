@@ -47,11 +47,7 @@ const Palette_Colors = {
 
     /** @type {Function|null} */ _setHwPalette         : null,
     /** @type {Function|null} */ _setRenderMode        : null,
-    /** @type {Function|null} */ _renderBlank          : null,
-    /** @type {Function|null} */ _renderBorder         : null,
-    /** @type {Function|null} */ _renderPixelFunc      : null,
-    /** @type {Function|null} */ _skipRender           : null,
-    /** @type {Function|null} */ _advancePixel         : null,
+    /** @type {Function|null} */ _sampleLightgun       : null,
     /** @type {Function|null} */ _syncPhase            : null,
     /** @type {Function|null} */ _triggerVBlank        : null,
     /** @type {Function|null} */ _adjustPLL            : null,
@@ -59,29 +55,23 @@ const Palette_Colors = {
     /** @type {Function|null} */ _updateRomConfig      : null,
     /** @type {Function|null} */ _triggerAsicDmaUpdate : null,
     /** @type {Function|null} */ _setDmaStatusControl  : null,
-    /** @type {Function|null} */ _getHsyncActive       : null,
-    /** @type {Function|null} */ _getVsyncActive       : null,
-    /** @type {Function|null} */ _getVcc               : null,
-    /** @type {Function|null} */ _getVlcCrtc           : null,
-    /** @type {Function|null} */ _getAsicLocked        : null,
-    /** @type {Function|null} */ _getAsicPri           : null,
     /** @type {Function|null} */ _getAsicIvr           : null,
     /** @type {Function|null} */ _getDmaStatusControl  : null,
-    /** @type {Function|null} */ _getVblankCounter     : null,
-    /** @type {Function|null} */ _getLineBufferOffset  : null,
-    /** @type {Function|null} */ _getLineBufferLimit   : null,
-    /** @type {Function|null} */ _getPixelIndex        : null,
     /** @type {Function|null} */ _getRamData           : null,
+    /** @type {Function|null} */ _getMonitorPalette    : null,
+    /** Direct hot-path object references injected in link(). */
+    /** @type {Object|null} */ _crtc                 : null,
+    /** @type {Object|null} */ _dsm                  : null,
+    /** @type {Object|null} */ _vh                   : null,
+    /** @type {Object|null} */ _asic                 : null,
+    /** @type {Function|null} Active per-mode pixel renderer, bound to Video_Hardware. */
+    _renderFunc           : null,
     /**
      * Direct reference to the video RAM Uint8Array.
      * Assigned in link() for zero-overhead access in the pixel render hot path.
      * @type {Uint8Array|null}
      */
     ramArray              : null,
-    /** @type {Function|null} */ _getBorder            : null,
-    /** @type {Function|null} */ _getMaRow             : null,
-    /** @type {Function|null} */ _getVlc               : null,
-    /** @type {Function|null} */ _getMonitorPalette    : null,
 
     /** @type {number} Active machine type (0=464 … 5=464+). */
     machineType   : 2,
@@ -95,11 +85,7 @@ const Palette_Colors = {
         if (bus.getMonitorPalette)        this._getMonitorPalette   = bus.getMonitorPalette;
         if (bus.setHwPalette)             this._setHwPalette        = bus.setHwPalette;
         if (bus.setRenderMode)            this._setRenderMode       = bus.setRenderMode;
-        if (bus.renderBlank)              this._renderBlank         = bus.renderBlank;
-        if (bus.renderBorder)             this._renderBorder        = bus.renderBorder;
-        if (bus.renderPixelFunc)          this._renderPixelFunc     = bus.renderPixelFunc;
-        if (bus.skipRender)               this._skipRender          = bus.skipRender;
-        if (bus.advancePixel)             this._advancePixel        = bus.advancePixel;
+        if (bus.sampleLightgun)           this._sampleLightgun      = bus.sampleLightgun;
         if (bus.syncPhase)                this._syncPhase           = bus.syncPhase;
         if (bus.triggerVBlank)            this._triggerVBlank       = bus.triggerVBlank;
         if (bus.adjustPLL)                this._adjustPLL           = bus.adjustPLL;
@@ -107,23 +93,15 @@ const Palette_Colors = {
         if (bus.updateRomConfig)          this._updateRomConfig     = bus.updateRomConfig;
         if (bus.triggerAsicDmaUpdate)     this._triggerAsicDmaUpdate = bus.triggerAsicDmaUpdate;
         if (bus.setDmaStatusControl)      this._setDmaStatusControl  = bus.setDmaStatusControl;
-        if (bus.getHsyncActive)           this._getHsyncActive       = bus.getHsyncActive;
-        if (bus.getVsyncActive)           this._getVsyncActive       = bus.getVsyncActive;
-        if (bus.getVcc)                   this._getVcc               = bus.getVcc;
-        if (bus.getVlcCrtc)               this._getVlcCrtc           = bus.getVlcCrtc;
-        if (bus.getAsicLocked)            this._getAsicLocked        = bus.getAsicLocked;
-        if (bus.getAsicPri)               this._getAsicPri           = bus.getAsicPri;
         if (bus.getAsicIvr)               this._getAsicIvr           = bus.getAsicIvr;
         if (bus.getDmaStatusControl)      this._getDmaStatusControl   = bus.getDmaStatusControl;
-        if (bus.getVblankCounter)         this._getVblankCounter      = bus.getVblankCounter;
-        if (bus.getLineBufferOffset)      this._getLineBufferOffset   = bus.getLineBufferOffset;
-        if (bus.getLineBufferLimit)       this._getLineBufferLimit    = bus.getLineBufferLimit;
-        if (bus.getPixelIndex)            this._getPixelIndex         = bus.getPixelIndex;
         if (bus.getRamData)               this._getRamData            = bus.getRamData;
         if (bus.getRamArrayRef)           this.ramArray               = bus.getRamArrayRef();
-        if (bus.getBorder)                this._getBorder             = bus.getBorder;
-        if (bus.getMaRow)                 this._getMaRow              = bus.getMaRow;
-        if (bus.getVlc)                   this._getVlc                = bus.getVlc;
+        if (bus.getCrtcRef)               this._crtc                 = bus.getCrtcRef();
+        if (bus.getDsmRef)                this._dsm                  = bus.getDsmRef();
+        if (bus.getVhRef)                 this._vh                   = bus.getVhRef();
+        if (bus.getAsicRef)               this._asic                 = bus.getAsicRef();
+        this._renderFunc = this._vh ? this._vh.renderMode0.bind(this._vh) : null;
     },
 
     /**
@@ -193,6 +171,12 @@ const Palette_Colors = {
     vsyncActive    : false,
     /** Number of Gate Array clock cycles since HSync started. @type {number} */
     hsyncCounter   : 0,
+    /** Number of T-states to wait before raising the raster interrupt. @type {number} */
+    RASTER_INT_DELAY_TICKS: 1,
+    /** Internal raster interrupt countdown. @type {number} */
+    rasterIntDelay : 0,
+    /** */
+    rasterIntPending: false,
     /** Whether a colour update is queued for the next tick. @type {boolean} */
     colorQueued     : false,
     /**
@@ -282,6 +266,8 @@ const Palette_Colors = {
         this.vsyncActive     = false;
         this.hsyncActive     = false;
         this.hsyncCounter    = 0;
+        this.rasterIntDelay  = 0;
+        this.rasterIntPending = false;
         this.colorQueued     = false;
         this.vsyncTriggered  = false;
         this.colorUpdateType  = COLOR_UPDATE_NONE;
@@ -300,6 +286,7 @@ const Palette_Colors = {
 
         this._setRenderMode(0);
         this.currentLut = this.lutMode0;
+        this._renderFunc = this._vh ? this._vh.renderMode0.bind(this._vh) : null;
     },
 
     /**
@@ -322,7 +309,7 @@ const Palette_Colors = {
                 this.queueColorUpdate(this.selectedPen, data & 31);
                 break;
             case 4: case 5:
-                if (!this._getAsicLocked() && (data >>> 5) === 5) {
+                if (!this._asic.asicLocked && (data >>> 5) === 5) {
                     this._selectAsicRom(data);
                 } else {
                     if (data & 0x10) { this.gaIntStatus &= 0x7F; this.scanlineCounter = 0; }
@@ -343,11 +330,20 @@ const Palette_Colors = {
      *   - HSync counter is used to time PLL phase adjustment.
      */
     checkInterrupts() {
+        if (this.rasterIntPending) {
+            this.rasterIntDelay--;
+            if (this.rasterIntDelay <= 0) {
+                this.rasterIntPending = false;
+                this.triggerInterrupt();
+            }
+        }
         if (this.hsyncActive) {
             this.hsyncCounter++;
 
-            if (!this.vsyncTriggered && this._getAsicPri() !== 0) {
-                if ((this._getVcc() << 3 | this._getVlcCrtc()) === this._getAsicPri()) {
+            const crtc = this._crtc;
+            const asicPri = this._asic.asicPri;
+            if (!this.vsyncTriggered && asicPri !== 0) {
+                if ((crtc.vcc << 3 | crtc.vlc_crtc) === asicPri) {
                     this.triggerInterrupt();
                     this.vsyncTriggered = true;
                 }
@@ -356,8 +352,9 @@ const Palette_Colors = {
             if (this.hsyncCounter === 6) this.updatePll();
         }
 
-        if (this._getHsyncActive() !== this.hsyncActive) {
-            this.hsyncActive = this._getHsyncActive();
+        const hsyncNow = this._crtc.hsyncActive;
+        if (hsyncNow !== this.hsyncActive) {
+            this.hsyncActive = hsyncNow;
             if (this.hsyncActive) {
                 this._syncPhase();
                 this.hsyncCounter = 0;
@@ -367,8 +364,9 @@ const Palette_Colors = {
             }
         }
 
-        if (this._getVsyncActive() !== this.vsyncActive) {
-            this.vsyncActive = this._getVsyncActive();
+        const vsyncNow = this._crtc.vsyncActive;
+        if (vsyncNow !== this.vsyncActive) {
+            this.vsyncActive = vsyncNow;
             if (this.vsyncActive) {
                 this.interruptDelay = 2;
                 this._triggerVBlank();
@@ -380,20 +378,29 @@ const Palette_Colors = {
      * Advances the scanline interrupt counter and handles VSync delay.
      * Triggers an interrupt when the counter reaches 52 (or after the VSync delay expires).
      */
+    _triggerRasterInterrupt() {
+        if (this.RASTER_INT_DELAY_TICKS > 0) {
+            this.rasterIntPending = true;
+            this.rasterIntDelay = this.RASTER_INT_DELAY_TICKS;
+        } else {
+            this.triggerInterrupt();
+        }
+    },
+
     tickScanline() {
         this.scanlineCounter++;
         if (this.interruptDelay > 0) {
             this.interruptDelay--;
             if (this.interruptDelay === 0) {
-                if (this.scanlineCounter > 31 && this._getAsicPri() === 0) {
-                    this.triggerInterrupt();
+                if (this.scanlineCounter > 31 && this._asic.asicPri === 0) {
+                    this._triggerRasterInterrupt();
                 }
                 this.scanlineCounter = 0;
             }
         }
         if (this.scanlineCounter > 51) {
             this.scanlineCounter = 0;
-            if (this._getAsicPri() === 0) this.triggerInterrupt();
+            if (this._asic.asicPri === 0) this._triggerRasterInterrupt();
         }
         this.vsyncTriggered = false;
     },
@@ -556,29 +563,52 @@ const Palette_Colors = {
      *      addr = (maRow & 0x3000) << 2 | (vlc & 7) << 11 | (maRow & 0x3FF) << 1
      */
     tick() {
-        const px = this._getPixelIndex();
-        const lo = this._getLineBufferOffset();
-        const hi = this._getLineBufferLimit();
+        const crtc = this._crtc;
+        const vh = this._vh;
+        const px = vh.pixelIndex;
+        const lo = this._dsm.lineBufferOffset;
+        const hi = this._dsm.lineBufferLimit;
+        const ma = crtc.maRow;
 
-        if (px >= lo && px < hi) {
-            if (this._getVblankCounter() > 0 || this._getHsyncActive()) {
-                this._renderBlank();
+        // Lightgun: the address of the cell being drawn is the one the CRTC
+        // light-pen input latches when the beam crosses the aim point.
+        // `videoAddress` is the byte address fetched for these very 16 pixels,
+        // so its low 10 bits give the cell within the line; `maRow` already
+        // points at the *next* character (the CRTC advances it after the Gate
+        // Array tick), but its MA13–MA10 bits are constant for the whole line
+        // and are the only place the display page (MA11–MA10, e.g. the 0x38xx
+        // page some games switch to while firing) can be read from — the byte
+        // address does not carry them.
+        if (this._sampleLightgun !== null && px >= lo && px < hi) {
+            const va = this.videoAddress;
+            this._sampleLightgun(px, (ma & 0x3C00) | ((va >>> 1) & 0x3FF));
+        }
+
+        if (px >= lo && px < hi && !vh.skipVideo) {
+            if (this._dsm.vblankCounter > 0 || crtc.hsyncActive) {
+                vh.renderBlank();
             } else if (this.border) {
-                this._renderBorder();
+                vh.renderBorder();
             } else {
                 const word = (this.currentLut[this.ramArray[this.videoAddress + 1]] << 8)
                            |  this.currentLut[this.ramArray[this.videoAddress]];
-                this._renderPixelFunc(word);
+                if (this._renderFunc !== null) this._renderFunc(word);
+                else switch (vh.renderMode) {
+                    case 0: vh.renderMode0(word); break;
+                    case 1: vh.renderMode1(word); break;
+                    default: vh.renderMode2(word); break;
+                }
             }
         } else {
-            this._skipRender();
+            vh.skipRender();
         }
 
-        this._advancePixel();
-        this.border       = this._getBorder();
-        this.videoAddress = (this._getMaRow() & 0x3000) << 2
-                          | (this._getVlc()   & 7)      << 11
-                          | (this._getMaRow() & 0x3FF)  << 1;
+        vh.pixelIndex = px + 16;
+        vh.spriteX = (vh.spriteX + 16) & 1023;
+        this.border       = crtc.border;
+        this.videoAddress = (ma & 0x3000) << 2
+                          | (crtc.vlc & 7) << 11
+                          | (ma & 0x3FF)   << 1;
     },
 
     /**
@@ -587,11 +617,24 @@ const Palette_Colors = {
      * Mode 3 reuses the Mode 0 render function with the Mode 3 LUT.
      */
     applyPaletteMode() {
+        const vh = this._vh;
         switch (this.romConfig) {
-            case 0: this.currentLut = this.lutMode0; this._setRenderMode(0); break;
-            case 1: this.currentLut = this.lutMode1; this._setRenderMode(1); break;
-            case 2: this.currentLut = this.lutMode2; this._setRenderMode(2); break;
-            case 3: this.currentLut = this.lutMode3; this._setRenderMode(0); break;
+            case 0:
+                this.currentLut = this.lutMode0; this._setRenderMode(0);
+                if (vh) this._renderFunc = vh.renderMode0.bind(vh);
+                break;
+            case 1:
+                this.currentLut = this.lutMode1; this._setRenderMode(1);
+                if (vh) this._renderFunc = vh.renderMode1.bind(vh);
+                break;
+            case 2:
+                this.currentLut = this.lutMode2; this._setRenderMode(2);
+                if (vh) this._renderFunc = vh.renderMode2.bind(vh);
+                break;
+            case 3:
+                this.currentLut = this.lutMode3; this._setRenderMode(0);
+                if (vh) this._renderFunc = vh.renderMode0.bind(vh);
+                break;
         }
     }
 };

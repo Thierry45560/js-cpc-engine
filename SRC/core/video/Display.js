@@ -28,25 +28,20 @@
  */
 const Video_Hardware = {
 
-    /** @type {Function|null} Applies the next queued palette colour change. */
-    _applyQueuedColor: null,
-
     /** @type {number} Active machine type. */
     machineType   : 2,
-    /** @type {Array|null} Active monitor palette (paletteColor / paletteGreen / paletteGray). */
+    /** @type {Array|Uint32Array|null} Active monitor palette (paletteColor / paletteGreen / paletteGray). */
     monitorPalette: null,
     /** @type {number} Current horizontal character counter from CRTC (for sprite X alignment). */
     hccCounter    : 0,
     /** @type {Uint8Array|null} CPC+ hardware sprite pixel-replacement buffer (1024 bytes). */
     asicPriBuffer : null,
 
-    /** @type {Function|null} */ _getLineBufferOffset: null,
-    /** @type {Function|null} */ _setLineBufferOffset: null,
-    /** @type {Function|null} */ _getCurrentLineY    : null,
-    /** @type {Function|null} */ _getTopBorderLine   : null,
-    /** @type {Function|null} */ _getAsicPriBuffer   : null,
-    /** @type {Function|null} */ _getHccCounter      : null,
-    /** @type {Function|null} */ _getCrtcHStart      : null,
+    /** Direct hot-path object references injected in link(). */
+    /** @type {Object|null} */ _crtc    : null,
+    /** @type {Object|null} */ _dsm     : null,
+    /** @type {Object|null} */ _pri     : null,
+    /** @type {Object|null} */ _palette : null,
 
     /**
      * Injects external dependencies from CPC_Bus.js.
@@ -55,14 +50,10 @@ const Video_Hardware = {
     link(bus) {
         if ('machineType'    in bus) this.machineType    = bus.machineType;
         if (bus.monitorPalette)      this.monitorPalette = bus.monitorPalette;
-        if (bus.applyQueuedColor)    this._applyQueuedColor = bus.applyQueuedColor;
-        if (bus.getLineBufferOffset) this._getLineBufferOffset = bus.getLineBufferOffset;
-        if (bus.setLineBufferOffset) this._setLineBufferOffset = bus.setLineBufferOffset;
-        if (bus.getCurrentLineY)     this._getCurrentLineY     = bus.getCurrentLineY;
-        if (bus.getTopBorderLine)    this._getTopBorderLine    = bus.getTopBorderLine;
-        if (bus.getAsicPriBuffer)    this._getAsicPriBuffer    = bus.getAsicPriBuffer;
-        if (bus.getHccCounter)       this._getHccCounter       = bus.getHccCounter;
-        if (bus.getCrtcHStart)       this._getCrtcHStart       = bus.getCrtcHStart;
+        if (bus.getCrtcRef)          this._crtc           = bus.getCrtcRef();
+        if (bus.getDsmRef)           this._dsm            = bus.getDsmRef();
+        if (bus.getAsicPriManagerRef) this._pri           = bus.getAsicPriManagerRef();
+        if (bus.getPaletteRef)       this._palette        = bus.getPaletteRef();
     },
 
     /** Pixel width of the internal render buffer. @type {number} */
@@ -84,9 +75,9 @@ const Video_Hardware = {
     /** @type {number} */ _actMaxY: -1,
 
     /**
-     * Lignes vides (un caractère CPC = 8 lignes) retirées de la fenêtre
-     * d'affichage en haut et en bas. Elles restent stables d'une frame à
-     * l'autre tant que leur détection ne change pas durablement.
+     * Blank rows (one CPC character row = 8 lines) removed from the display
+     * window at the top and bottom. They stay stable from one frame to the
+     * next as long as their detection does not change persistently.
      * @type {number}
      */
     _padTop   : 0,
@@ -97,36 +88,38 @@ const Video_Hardware = {
     /**
      * 12-bit colour → 32-bit RGBA table for colour monitor.
      * Each entry is a gamma-corrected RGBA Uint32 (endian-aware).
-     * @type {number[]}
+     * @type {Uint32Array}
      */
-    paletteColor: new Array(4096),
+    paletteColor: new Uint32Array(4096),
     /**
      * 12-bit luminance → 32-bit RGBA table for green-phosphor monitor.
      * Uses a perceptual luminance weighted sum (3R + 9G + B) with γ=1.9.
-     * @type {number[]}
+     * @type {Uint32Array}
      */
-    paletteGreen: new Array(4096),
+    paletteGreen: new Uint32Array(4096),
     /**
      * 12-bit luminance → 32-bit RGBA table for grey-scale monitor.
      * Uses the same luminance formula as paletteGreen with γ=1.7.
-     * @type {number[]}
+     * @type {Uint32Array}
      */
-    paletteGray : new Array(4096),
+    paletteGray : new Uint32Array(4096),
 
     /**
      * Rendered colour values for pens 0–31, indexed by pen number.
      * Each entry is a 32-bit RGBA Uint32 ready to be written to pixelBuffer32.
-     * @type {number[]}
+     * @type {Uint32Array}
      */
-    hwPalette: new Array(32),
+    hwPalette: new Uint32Array(32),
 
     /** @type {CanvasRenderingContext2D|null} */ canvasCtx    : null,
     /** @type {ImageData|null} */               imageData    : null,
     /** @type {Uint32Array|null} */             pixelBuffer32: null,
-    /** @type {number|null} Opaque alpha mask — 0xFF000000 (LE) or 0x000000FF (BE). */
-    opaqueAlpha  : null,
-    /** @type {number|null} Current write position in pixelBuffer32. */
-    pixelIndex   : null,
+    /** @type {number} Opaque alpha mask — 0xFF000000 (LE) or 0x000000FF (BE). */
+    opaqueAlpha  : 0,
+    /** @type {number} Current write position in pixelBuffer32. */
+    pixelIndex   : 0,
+    /** When true (turbo mode), Gate Array skips pixel decoding/rendering. */
+    skipVideo    : false,
     /** Horizontal sprite position for CPC+ PRI overlay. @type {number} */
     spriteX      : 0,
 
@@ -138,11 +131,24 @@ const Video_Hardware = {
     frameCounter: 0,
 
     /**
-     * Currently active pixel renderer function (renderMode0 / renderMode1 / renderMode2).
-     * Switched by Palette_Colors.applyPaletteMode() when the video mode changes.
-     * @type {Function|null}
+     * External presenters called after each complete frame (separate screen
+     * window, capture, etc.). Kept empty in normal use: one empty loop.
+     * @type {Function[]}
      */
-    renderPixelFunc: null,
+    frameHooks: [],
+
+    /** Notifies registered frame presenters with the current framebuffer. */
+    notifyFrame() {
+        const hooks = this.frameHooks;
+        for (let i = 0; i < hooks.length; i++) hooks[i](this);
+    },
+
+    /**
+     * Currently active pixel mode (0, 1 or 2).
+     * Switched by Palette_Colors.applyPaletteMode() when the video mode changes.
+     * @type {number}
+     */
+    renderMode: 0,
 
     /**
      * Host CPU byte order, detected once in `init()`.
@@ -248,30 +254,36 @@ const Video_Hardware = {
     renderMode0(word) {
         const pal = this.hwPalette;
         const buf = this.pixelBuffer32;
+        const palette = this._palette;
         let   px  = this.pixelIndex;
         let   col;
         this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
-            const pri = this._getAsicPriBuffer();
-            // L'origine X des sprites est le premier caractère de la zone
-            // affichée. Ce caractère vaut hcc = hstart + 1 (la bordure est
-            // relue après le rendu du caractère), d'où le « - 1 » : sans lui
-            // les sprites sont décalés d'un caractère (16 pixels) vers la gauche.
-            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
+            const pri = this._pri.buffer;
+            const crtc = this._crtc;
+            // The sprite X origin is the first character of the displayed
+            // area. That character has hcc = hstart + 1 (the border is
+            // re-read after rendering the character), hence the "- 1":
+            // without it the sprites are shifted one character (16 pixels) left.
+            let sx = (((crtc.hcc_counter - ((crtc.registers[8] >> 4) & 3) - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
-                if (i === 8) this._applyQueuedColor();
+                if (i === 8 && palette.colorQueued) palette.applyQueuedColor();
                 if ((i & 3) === 0) { col = pal[word & 15]; word >>>= 4; }
                 const spc = pri[sx];
                 buf[px++] = spc !== 0 ? pal[16 + spc] : col;
                 sx = (sx + 1) & 1023;
             }
         } else {
-            for (let i = 0; i < 16; i++) {
-                if (i === 8)  this._applyQueuedColor();
-                if ((i & 3) === 0) { col = pal[word & 15]; word >>>= 4; }
-                buf[px++] = col;
-            }
+            col = pal[word & 15]; word >>>= 4;
+            buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col; px += 4;
+            col = pal[word & 15]; word >>>= 4;
+            buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col; px += 4;
+            if (palette.colorQueued) palette.applyQueuedColor();
+            col = pal[word & 15]; word >>>= 4;
+            buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col; px += 4;
+            col = pal[word & 15];
+            buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col;
         }
     },
 
@@ -284,28 +296,42 @@ const Video_Hardware = {
     renderMode1(word) {
         const pal = this.hwPalette;
         const buf = this.pixelBuffer32;
+        const palette = this._palette;
         let   px  = this.pixelIndex;
         let   col;
         this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
-            const pri = this._getAsicPriBuffer();
-            // L'origine X des sprites est le premier caractère de la zone
-            // affichée (hcc = hstart + 1), d'où le « - 1 ».
-            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
+            const pri = this._pri.buffer;
+            const crtc = this._crtc;
+            // The sprite X origin is the first character of the displayed
+            // area (hcc = hstart + 1), hence the "- 1".
+            let sx = (((crtc.hcc_counter - ((crtc.registers[8] >> 4) & 3) - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
-                if (i === 8)  this._applyQueuedColor();
+                if (i === 8 && palette.colorQueued) palette.applyQueuedColor();
                 if ((i & 1) === 0) { col = pal[word & 3]; word >>>= 2; }
                 const spc = pri[sx];
                 buf[px++] = spc !== 0 ? pal[16 + spc] : col;
                 sx = (sx + 1) & 1023;
             }
         } else {
-            for (let i = 0; i < 16; i++) {
-                if (i === 8)  this._applyQueuedColor();
-                if ((i & 1) === 0) { col = pal[word & 3]; word >>>= 2; }
-                buf[px++] = col;
-            }
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            if (palette.colorQueued) palette.applyQueuedColor();
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3]; word >>>= 2;
+            buf[px] = col; buf[px + 1] = col; px += 2;
+            col = pal[word & 3];
+            buf[px] = col; buf[px + 1] = col;
         }
     },
 
@@ -318,24 +344,34 @@ const Video_Hardware = {
     renderMode2(word) {
         const pal = this.hwPalette;
         const buf = this.pixelBuffer32;
+        const palette = this._palette;
         let   px  = this.pixelIndex;
         this._trackActive(px, 16);
 
         if (this.machineType >= 4) {
-            const pri = this._getAsicPriBuffer();
-            // L'origine X des sprites est le premier caractère de la zone
-            // affichée (hcc = hstart + 1), d'où le « - 1 ».
-            let sx = (((this._getHccCounter() - this._getCrtcHStart() - 1) & 0x3F) << 4);
+            const pri = this._pri.buffer;
+            const crtc = this._crtc;
+            // The sprite X origin is the first character of the displayed
+            // area (hcc = hstart + 1), hence the "- 1".
+            let sx = (((crtc.hcc_counter - ((crtc.registers[8] >> 4) & 3) - 1) & 0x3F) << 4);
             for (let i = 0; i < 16; i++) {
-                if (i === 8) this._applyQueuedColor();
+                if (i === 8 && palette.colorQueued) palette.applyQueuedColor();
                 const spc = pri[sx];
                 buf[px++] = spc !== 0 ? pal[16 + spc] : pal[word & 1];
                 word >>>= 1;
                 sx = (sx + 1) & 1023;
             }
         } else {
-            for (let i = 0; i < 16; i++) {
-                if (i === 8) this._applyQueuedColor();
+            // On GA 40007/40008/40010, Mode 2 pixels are emitted one pixel
+            // ahead of the other modes: a colour update queued on the 9th
+            // Pixel-M2 of the character affects i >= 9, leaving the first
+            // pixel of the second VRAM byte in the previous colour.
+            for (let i = 0; i < 9; i++) {
+                buf[px++] = pal[word & 1];
+                word >>>= 1;
+            }
+            if (palette.colorQueued) palette.applyQueuedColor();
+            for (let i = 9; i < 16; i++) {
                 buf[px++] = pal[word & 1];
                 word >>>= 1;
             }
@@ -351,8 +387,9 @@ const Video_Hardware = {
      * @returns {void}
      */
     _trackActive(px, count) {
-        const x   = (px % this.width) - 15;
-        const y   = (px / this.width) | 0;
+        const dsm = this._dsm;
+        const x   = px - dsm.lineBufferOffset - 15;
+        const y   = dsm.currentLineY - dsm.topBorderLine;
         const fin = x + count;
         if (x   < this._actMinX) this._actMinX = x;
         if (fin > this._actMaxX) this._actMaxX = fin;
@@ -372,8 +409,8 @@ const Video_Hardware = {
             const y = Math.max(0, this._actMinY);
             const w = Math.min(this.width - 15, this._actMaxX) - x;
             const h = Math.min(this.height, this._actMaxY + 1) - y;
-            // Ignore les frames dégénérées (écran éteint, zone minuscule) : on
-            // garde le dernier cadrage valide plutôt que de recadrer sur rien.
+            // Ignore degenerate frames (screen off, tiny area): keep the last
+            // valid crop rather than cropping to nothing.
             if (w >= 128 && h >= 64) {
                 this._syncPadding(this._paddingRows(y, h));
                 const top    = Math.min(this._padTop, h - 64);
@@ -388,18 +425,18 @@ const Video_Hardware = {
     },
 
     /**
-     * Détecte la ligne de caractères vide qui borde la fenêtre d'affichage :
-     * quand le jeu n'occupe pas toute la fenêtre du CRTC, les 8 lignes d'un
-     * caractère restent d'une seule couleur sur toute la largeur visible et se
-     * confondent avec la bordure. Le recadrage les retire.
-     * @param {number} y Première ligne de la zone active.
-     * @param {number} h Hauteur de la zone active.
-     * @returns {{top:number, bottom:number}} Lignes vides détectées (0 ou 8).
+     * Detects the blank character row bordering the display window:
+     * when the game does not fill the whole CRTC window, the 8 lines of a
+     * character stay a single colour across the visible width and blend into
+     * the border. The crop removes them.
+     * @param {number} y First line of the active area.
+     * @param {number} h Height of the active area.
+     * @returns {{top:number, bottom:number}} Detected blank rows (0 or 8).
      */
     _paddingRows(y, h) {
         const buf = this.pixelBuffer32;
         if (!buf || h < 80) return { top: 0, bottom: 0 };
-        // pixelBuffer32 contient 15 colonnes de plus que le canevas (putImageData(-15)).
+        // pixelBuffer32 holds 15 more columns than the canvas (putImageData(-15)).
         const blank = (row) => {
             if (row < 0 || row >= this.height) return false;
             const base = row * this.width + 15;
@@ -415,10 +452,9 @@ const Video_Hardware = {
     },
 
     /**
-     * Applique la détection des lignes vides après quelques frames, pour
-     * qu'une image transitoire (fondu, écran de chargement) ne fasse pas
-     * sauter le cadrage.
-     * @param {{top:number, bottom:number}} pad Lignes détectées sur la frame.
+     * Applies blank-row detection after a few frames, so a transient image
+     * (fade, loading screen) does not make the crop jump.
+     * @param {{top:number, bottom:number}} pad Rows detected on the frame.
      * @returns {void}
      */
     _syncPadding(pad) {
@@ -444,11 +480,18 @@ const Video_Hardware = {
     renderBorder() {
         const pal = this.hwPalette;
         const buf = this.pixelBuffer32;
+        const palette = this._palette;
         let   px  = this.pixelIndex;
-        for (let i = 0; i < 16; i++) {
-            if (i === 8) this._applyQueuedColor();
-            buf[px++] = pal[16];
+        let   col = pal[16];
+        buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col;
+        buf[px + 4] = col; buf[px + 5] = col; buf[px + 6] = col; buf[px + 7] = col;
+        px += 8;
+        if (palette.colorQueued) {
+            palette.applyQueuedColor();
+            col = pal[16];
         }
+        buf[px] = col; buf[px + 1] = col; buf[px + 2] = col; buf[px + 3] = col;
+        buf[px + 4] = col; buf[px + 5] = col; buf[px + 6] = col; buf[px + 7] = col;
     },
 
     /**
@@ -458,9 +501,9 @@ const Video_Hardware = {
     renderBlank() {
         const buf   = this.pixelBuffer32;
         const blank = this.opaqueAlpha;
-        let   px    = this.pixelIndex;
-        this._applyQueuedColor();
-        for (let i = 0; i < 16; i++) buf[px++] = blank;
+        const px    = this.pixelIndex;
+        if (this._palette.colorQueued) this._palette.applyQueuedColor();
+        buf.fill(blank, px, px + 16);
     },
 
     /**
@@ -468,7 +511,7 @@ const Video_Hardware = {
      * Applies any queued colour change but writes no pixels.
      */
     skipRender() {
-        this._applyQueuedColor();
+        if (this._palette.colorQueued) this._palette.applyQueuedColor();
     },
 
     /**
@@ -476,7 +519,7 @@ const Video_Hardware = {
      */
     clear() {
         this.pixelIndex = 0;
-        this._setLineBufferOffset(0);
+        this._dsm.lineBufferOffset = 0;
         this.display();
     },
 
@@ -487,10 +530,11 @@ const Video_Hardware = {
      * WebGPU and turbo mode replace this function in-place via CPC_Bus.js wiring.
      */
     display() {
-        const start = Math.max(this.pixelIndex, this._getLineBufferOffset());
+        const start = Math.max(this.pixelIndex, this._dsm.lineBufferOffset);
         this.pixelBuffer32.fill(this.opaqueAlpha, start < 0 ? 0 : start);
         this.frameCounter++;
         this.canvasCtx.putImageData(this.imageData, -15, 0);
+        this.notifyFrame();
     },
 
     /**
@@ -498,8 +542,9 @@ const Video_Hardware = {
      * Requires a `fillStyle` to have been set on `canvasCtx` before calling.
      */
     oG() {
-        const beamX = this.pixelIndex - this._getLineBufferOffset() - 15;
-        const beamY = this._getCurrentLineY() - this._getTopBorderLine() + 1;
+        const dsm = this._dsm;
+        const beamX = this.pixelIndex - dsm.lineBufferOffset - 15;
+        const beamY = dsm.currentLineY - dsm.topBorderLine + 1;
         this.canvasCtx.fillRect(beamX, 0, 1, 272);
         this.canvasCtx.fillRect(0, beamY, 768, 1);
     }
@@ -529,7 +574,6 @@ const Video_Hardware = {
 const Display_Sync_Manager = {
 
     /** @type {Function|null} */ _display     : null,
-    /** @type {Function|null} */ _setPixelIndex: null,
     /** Called after each emulated frame is rendered, independent of host FPS. */
     _onFrame: null,
 
@@ -549,7 +593,6 @@ const Display_Sync_Manager = {
         if ('displayWidth'  in bus) this.displayWidth  = bus.displayWidth;
         if ('displayHeight' in bus) this.displayHeight = bus.displayHeight;
         if (bus.display)             this._display      = bus.display;
-        if (bus.setPixelIndex)       this._setPixelIndex = bus.setPixelIndex;
         if (bus.onFrame)             this._onFrame = bus.onFrame;
         if (bus.publishActiveRect)   this._publishActiveRect = bus.publishActiveRect;
     },
@@ -567,30 +610,30 @@ const Display_Sync_Manager = {
      */
     MAX_LINES_PER_FRAME: 350,
 
-    /** Remaining blank lines for the VBlank period (counts down from 26). @type {number|null} */
-    vblankCounter    : null,
-    /** Nominal T-states per frame (16 384 = 4 MHz / 244 lines / ~50 Hz). @type {number|null} */
-    baseCyclesPerFrame: null,
-    /** PLL-adjusted T-states per frame. @type {number|null} */
-    adjCyclesPerFrame : null,
-    /** Accumulates T-states within the current frame for frame boundary detection. @type {number|null} */
-    frameAccumulator : null,
-    /** Captures frameAccumulator at each HSync for phase error measurement. @type {number|null} */
-    phaseAccumulator : null,
-    /** True once per frame after adjustPLL() has been called. @type {boolean|null} */
-    isPhaseSynced    : null,
-    /** Current raster scan line (0-based). @type {number|null} */
-    currentLineY     : null,
-    /** Pixel offset of the first visible line in pixelBuffer32. @type {number|null} */
-    lineBufferOffset : null,
-    /** Pixel offset past the last visible line (exclusive). @type {number|null} */
-    lineBufferLimit  : null,
-    /** First visible scan line (computed each frame). @type {number|null} */
-    topBorderLine    : null,
-    /** Last visible scan line + 1. @type {number|null} */
-    bottomBorderLine : null,
-    /** Integrator for long-term drift between emulator and host refresh rate. @type {number|null} */
-    driftCompensation: null,
+    /** Remaining blank lines for the VBlank period (counts down from 26). @type {number} */
+    vblankCounter    : 0,
+    /** Nominal T-states per frame (16 384 = 4 MHz / 244 lines / ~50 Hz). @type {number} */
+    baseCyclesPerFrame: 16384,
+    /** PLL-adjusted T-states per frame. @type {number} */
+    adjCyclesPerFrame : 16384,
+    /** Accumulates T-states within the current frame for frame boundary detection. @type {number} */
+    frameAccumulator : 0,
+    /** Captures frameAccumulator at each HSync for phase error measurement. @type {number} */
+    phaseAccumulator : 0,
+    /** True once per frame after adjustPLL() has been called. @type {boolean} */
+    isPhaseSynced    : false,
+    /** Current raster scan line (0-based). @type {number} */
+    currentLineY     : 0,
+    /** Pixel offset of the first visible line in pixelBuffer32. @type {number} */
+    lineBufferOffset : 0,
+    /** Pixel offset past the last visible line (exclusive). @type {number} */
+    lineBufferLimit  : 0,
+    /** First visible scan line (computed each frame). @type {number} */
+    topBorderLine    : 24,
+    /** Last visible scan line + 1. @type {number} */
+    bottomBorderLine : 296,
+    /** Integrator for long-term drift between emulator and host refresh rate. @type {number} */
+    driftCompensation: 0,
 
     /**
      * Resets all PLL state to initial values.
@@ -712,7 +755,7 @@ const Display_Sync_Manager = {
                                 : this.lineBufferOffset + this.displayWidth;
 
         const fineXScroll = (this.frameAccumulator >>> 4) & 15;
-        this._setPixelIndex(this.lineBufferOffset - 1 - 176 + fineXScroll);
+        Video_Hardware.pixelIndex = this.lineBufferOffset - 1 - 176 + fineXScroll;
 
         if (this.vblankCounter > 0) this.vblankCounter--;
         this.isPhaseSynced = false;

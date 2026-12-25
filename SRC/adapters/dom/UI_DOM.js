@@ -2,7 +2,7 @@
  * @file UI_DOM.js
  * @module UI_Manager
  *
- * Single point of contact between the JS CPC emulator and the DOM.
+ * Single point of contact between the JS-CPC emulator and the DOM.
  *
  * All DOM interactions live here — no other emulator module touches the DOM
  * directly, keeping core modules (AY38910, Memory, Display, …) purely logical
@@ -194,6 +194,8 @@ const UI_Manager = {
         Floppy_Drive_A.ledElement    = this.driveLedA;
         Floppy_Drive_B.ledElement    = this.driveLedB;
         Tape_Recorder.counterElement = this.tapeCounterEl;
+        this.bindScreenWindowButton();
+        this.bindReplayTools();
     },
 
     // ---------------------------------------------------------------------------
@@ -317,7 +319,7 @@ const UI_Manager = {
         if (!journal) return;
         journal.insertAdjacentHTML(
             "afterbegin",
-            "<div>JS CPC won't work on this browser:</div><ul>"
+            "<div>JS-CPC won't work on this browser:</div><ul>"
         );
         journal.insertAdjacentHTML("beforeend", "</ul>");
         journal.style.display = '';
@@ -328,8 +330,8 @@ const UI_Manager = {
     // ---------------------------------------------------------------------------
 
     /**
-     * Updates the status bar with the current frames-per-second count.
-     * Prefixes the label with a lightning bolt when turbo mode is active.
+     * Legacy status-bar FPS helper, unused by the current pages (the live
+     * counter is Config_Manager.updateFps / Emulator_Core.updateFps).
      *
      * @param {number}  fps       - Measured frame rate.
      * @param {boolean} turboMode - Whether the emulator is running in turbo mode.
@@ -385,9 +387,27 @@ const UI_Manager = {
 
         const joy = document.querySelector("#checkbox-joystick");
         if (joy) {
+            const consoleMode = (typeof Config_Manager !== 'undefined' &&
+                typeof Config_Manager.isConsoleMode === 'function')
+                ? Config_Manager.isConsoleMode() : true;
+            const joystickOn = (consoleMode && typeof getCookie === "function")
+                ? (getCookie("joystick") !== "false") : true;
+            if (typeof Config_Manager !== 'undefined') Config_Manager.joystickEnabled = joystickOn;
+            joy.classList.toggle("active", joystickOn);
+            joy.setAttribute("aria-pressed", joystickOn ? "true" : "false");
+            if (typeof jscpcT === 'function') {
+                joy.setAttribute("title", jscpcT(joystickOn ? "Joystick clavier (actif)" : "Joystick clavier (désactivé)"));
+            }
             brancher(joy, 'click', function () {
                 Config_Manager.joystickEnabled = !Config_Manager.joystickEnabled;
                 this.classList.toggle("active");
+                this.setAttribute("aria-pressed", Config_Manager.joystickEnabled ? "true" : "false");
+                if (typeof jscpcT === 'function') {
+                    this.setAttribute("title", jscpcT(Config_Manager.joystickEnabled ? "Joystick clavier (actif)" : "Joystick clavier (désactivé)"));
+                }
+                if (consoleMode && typeof setCookie === 'function') {
+                    setCookie("joystick", Config_Manager.joystickEnabled, 365);
+                }
             });
         }
     },
@@ -420,6 +440,11 @@ const UI_Manager = {
      * @returns {void}
      */
     bindSettingsPanel() {
+        // Settings are console-only: game and play pages embed a hidden copy
+        // of the panel in ghost-ui and must not expose or apply it.
+        if (typeof Config_Manager !== 'undefined' &&
+            typeof Config_Manager.isConsoleMode === 'function' &&
+            !Config_Manager.isConsoleMode()) return;
         const ouvrir = document.querySelector("#checkbox-settings");
         const fermer = document.querySelector("#settings-close");
         const voile  = document.querySelector("#option-panel-overlay");
@@ -450,8 +475,9 @@ const UI_Manager = {
     // ---------------------------------------------------------------------------
 
     /**
-     * Reads the sound preference from the cookie, sets the initial icon state,
-     * and attaches a click handler that toggles audio output on/off.
+     * Sets the initial icon state and attaches a click handler that toggles
+     * audio output on/off. On console pages the initial state is read from the
+     * `sound` cookie; game and play pages always start with sound on.
      *
      * When sound is enabled, the first user gesture also arms
      * `bindAudioResume()`: the audio context cannot be created at load time
@@ -461,8 +487,17 @@ const UI_Manager = {
      * @returns {void}
      */
     bindSoundButton() {
-        const _soundCookie = getCookie("sound");
-        Config_Manager.soundEnabled = (_soundCookie !== "false");
+        const consoleMode = (typeof Config_Manager !== 'undefined' &&
+            typeof Config_Manager.isConsoleMode === 'function')
+            ? Config_Manager.isConsoleMode() : true;
+        if (consoleMode) {
+            const _soundCookie = getCookie("sound");
+            Config_Manager.soundEnabled = (_soundCookie !== "false");
+        } else {
+            // Game / play pages always start with sound on; the console's
+            // muted preference does not carry over.
+            Config_Manager.soundEnabled = true;
+        }
 
         if (Config_Manager.soundEnabled) {
             document.querySelector("#checkbox-sound")?.classList.add("active");
@@ -481,13 +516,13 @@ const UI_Manager = {
         brancher(document.querySelector("#checkbox-sound"), 'click', async function () {
             if (Config_Manager.soundEnabled) {
                 Config_Manager.soundEnabled = false;
-                setCookie("sound", false, 365);
+                if (consoleMode) setCookie("sound", false, 365);
                 this.classList.remove("active");
                 basculerIcone(this, "fa-volume-up", "fa-volume-mute");
             } else {
                 await Audio_Output.Resume();
                 Config_Manager.soundEnabled = true;
-                setCookie("sound", true, 365);
+                if (consoleMode) setCookie("sound", true, 365);
                 this.classList.add("active");
                 basculerIcone(this, "fa-volume-mute", "fa-volume-up");
             }
@@ -528,16 +563,16 @@ const UI_Manager = {
 
             const getFilesForMachine = (machineVal) => {
                 const p = `${ROM_PATH}${lang}/`;
-                if (machineVal === "boot_6128plus" || machineVal === "boot_464plus") {
+                if (machineVal === "boot_6128plus") {
                     return [typeof getSystemCartPath === "function"
                         ? getSystemCartPath(lang) : `${ROM_PATH}english/CPC_PLUS.CPR`];
                 }
                 switch (machineVal) {
-                    case "boot_cpc464":   return [`${p}464.ROM`,  `${p}BASIC1-0.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
-                    case "boot_cpc664":   return [`${p}664.ROM`,  `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
+                    case "boot_gx4000":   return [`${ROM_PATH}6128P.ROM`];
+                    case "boot_cpc464":
+                    case "boot_464plus":  return [`${p}464.ROM`,  `${p}BASIC1-0.ROM`];
+                    case "boot_cpc664":   return [`${p}664.ROM`,  `${p}BASIC664.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
                     case "boot_cpc6128":  return [`${p}6128.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
-                    // 6128P.ROM has no per-language copy: it lives at the ROM root.
-                    case "boot_6128plus": return [`${ROM_PATH}6128P.ROM`,`${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.7.ROM`];
                     default:              return [];
                 }
             };
@@ -599,12 +634,10 @@ const UI_Manager = {
      * @returns {void}
      */
     updateDrivePanels() {
-        const drivea = document.querySelector("#fieldset-drivea");
-        if (drivea) drivea.style.display = '';
-        const driveb = document.querySelector("#fieldset-driveb");
-        const tape   = document.querySelector("#fieldset-tape");
-        if (document.querySelector("#floppy-option")?.checked && driveb) driveb.style.display = '';
-        if (document.querySelector("#tape-option")?.checked && tape) tape.style.display = '';
+        if (typeof Config_Manager !== "undefined" &&
+            typeof Config_Manager.applyPeripheralVisibility === "function") {
+            Config_Manager.applyPeripheralVisibility();
+        }
     },
 
     /**
@@ -693,8 +726,7 @@ const UI_Manager = {
         setCookie("monitor",  radio("monitor"),  365);
         setCookie("audio",    radio("audio"),    365);
         setCookie("crtc",     radio("crtc"),     365);
-        setCookie("floppy",   coche("#floppy-option"), 365);
-        setCookie("tape",     coche("#tape-option"),   365);
+        // Drive and tape presence are session-only: never persisted.
         // The two expansions are exclusive: "ram" means the 512 KB option only.
         const ramKB = coche("#ram4-option") ? 4096 : (coche("#ram-option") ? 512 : 0);
         setCookie("ram",      ramKB === 512,  365);
@@ -740,12 +772,8 @@ const UI_Manager = {
         if (!["type0", "type1", "type2", "type3"].includes(val)) val = "type1";
         cocher(`input[type=radio][name=crtc][value=${val}]`);
 
-        const floppy = document.querySelector("#floppy-option");
-        const tape   = document.querySelector("#tape-option");
         const ram    = document.querySelector("#ram-option");
         const ram4   = document.querySelector("#ram4-option");
-        if (floppy) floppy.checked = getCookie("floppy") === "true";
-        if (tape)   tape.checked   = getCookie("tape")   === "true";
         if (ram)    ram.checked    = getCookie("ram")    === "true";
         if (ram4)   ram4.checked   = getCookie("ram4")   === "true";
         if (ram4?.checked && ram) ram.checked = false;
@@ -756,8 +784,9 @@ const UI_Manager = {
      * as a plain object.
      *
      * @returns {{ brand: string, firmware: string, monitor: string,
-     *             audio: string, crtcType: string, floppyB: boolean,
-     *             tape: boolean, ram: boolean, ram4: boolean }} Current UI configuration.
+     *             audio: string, crtcType: string, floppy: boolean,
+     *             tape: boolean, drive2: boolean, ram: boolean, ram4: boolean }}
+     *          Current UI configuration.
      */
     readConfigFromUI() {
         const radio = (name) => document.querySelector(`input[type=radio][name=${name}]:checked`)?.value;
@@ -768,8 +797,9 @@ const UI_Manager = {
             monitor  : radio("monitor"),
             audio    : radio("audio"),
             crtcType : radio("crtc"),
-            floppyB  : coche("#floppy-option"),
+            floppy   : coche("#floppy-option"),
             tape     : coche("#tape-option"),
+            drive2   : coche("#drive2-option"),
             ram      : coche("#ram-option"),
             ram4     : coche("#ram4-option"),
         };
@@ -779,36 +809,16 @@ const UI_Manager = {
      * Shows or hides the drive B and tape panels according to the provided
      * configuration, and updates the corresponding peripheral ready flags.
      *
-     * @param {{ floppyB: boolean, tape: boolean }} cfg - Subset of the UI config.
+     * Visibility now depends on the model's built-in hardware as well as the
+     * `floppy` / `tape` / `drive2` overrides, so the shared Config_Manager
+     * helper is the single source of truth.
+     *
      * @returns {void}
      */
-    applyDriveVisibility(cfg) {
-        // jQuery's `:visible` <=> the element has at least one render rect.
-        const visible = (sel) => (document.querySelector(sel)?.getClientRects().length ?? 0) > 0;
-
-        if (cfg.floppyB) {
-            Floppy_Drive_B.ready = true;
-            if (visible("#fieldset-drivea")) {
-                const b = document.querySelector("#fieldset-driveb");
-                if (b) b.style.display = '';
-            }
-        } else {
-            Floppy_Drive_B.ready = false;
-            const b = document.querySelector("#fieldset-driveb");
-            if (b) b.style.display = 'none';
-        }
-
-        if (cfg.tape) {
-            Tape_Recorder.ready = true;
-            if (visible("#fieldset-drivea")) {
-                const t = document.querySelector("#fieldset-tape");
-                if (t) t.style.display = '';
-            }
-        } else {
-            document.querySelector("#tape-stop")?.click();
-            Tape_Recorder.ready = false;
-            const t = document.querySelector("#fieldset-tape");
-            if (t) t.style.display = 'none';
+    applyDriveVisibility() {
+        if (typeof Config_Manager !== "undefined" &&
+            typeof Config_Manager.applyPeripheralVisibility === "function") {
+            Config_Manager.applyPeripheralVisibility();
         }
     },
 
@@ -909,7 +919,8 @@ const UI_Manager = {
             const reader = new FileReader();
             reader.onload = function (e) {
                 const data = new Uint8Array(e.target.result);
-                const parsed = WAV_Parser.parseFile(data);
+                // WAV, CDT or TZX: the dispatcher chooses from the signature.
+                const parsed = Tape_File_Parser.parseFile(data);
                 if (!parsed) return;
                 TapeController.ejectTape();
                 Tape_Recorder.diskImage = parsed;
@@ -1180,12 +1191,34 @@ const UI_Manager = {
 
             const reader = new FileReader();
             reader.onload = function (event) {
-                const data = new Uint8Array(event.target.result);
-                window.currentCprPath = `USER/${file.name}`;
+                let data = new Uint8Array(event.target.result);
+                let name = file.name;
+
+                // ZIP archive: extract the first CPR cartridge it contains.
+                if (data.length > 4 && data[0] === 0x50 && data[1] === 0x4B &&
+                    typeof ZIP_Parser !== 'undefined') {
+                    try {
+                        const zip   = new ZIP_Parser(data);
+                        const entry = zip.filelist.find(function (f) {
+                            return /\.cpr$/i.test(f.filename);
+                        });
+                        if (!entry) {
+                            alert((window.jscpcT || (s => s))('Aucune cartouche CPR dans cette archive ZIP.'));
+                            return;
+                        }
+                        data = zip.extract(entry.filename);
+                        name = entry.filename.split('/').pop();
+                    } catch (err) {
+                        alert(`[ZIP] ${err.message}`);
+                        return;
+                    }
+                }
+
+                window.currentCprPath = `USER/${name}`;
                 window.files          = window.files || {};
                 window.files[window.currentCprPath] = data;
                 const nom = document.querySelector('#cart-filename');
-                if (nom) nom.textContent = file.name;
+                if (nom) nom.textContent = name;
                 const eject = document.querySelector('#cart-eject');
                 eject?.classList.remove('disabled-button');
                 eject?.classList.add('button');
@@ -1239,30 +1272,112 @@ const UI_Manager = {
     // ---------------------------------------------------------------------------
 
     /**
-     * Wires the turbo toggle button. Enabling turbo mode also mutes the sound
-     * to avoid audio artefacts at above-normal emulation speed.
+     * Wires the turbo speed button: clicking it opens a menu with the speed
+     * choices 50%, 100%, 200%, 400% and Max. The current choice is reflected on
+     * the button (active style, badge and title) and persisted via cookie on
+     * console pages.
+     *
+     * Sound in turbo speeds is controlled by the "Keep sound in turbo mode"
+     * settings option (Config_Manager.turboKeepSound), not by muting here.
      *
      * @returns {void}
      */
     bindTurboButton() {
         const turbo = document.querySelector('#button-turbo');
         if (!turbo) return;
-        brancher(turbo, 'click', function () {
-            if (typeof toggleTurbo === 'undefined') return;
-            toggleTurbo();
-            if (Config_Manager.turboMode) {
-                this.classList.add('turbo-on');
-                if (Config_Manager.soundEnabled) {
-                    Config_Manager.soundEnabled = false;
-                    if (typeof setCookie === 'function') setCookie('sound', false, 365);
-                    const son = document.querySelector('#checkbox-sound');
-                    son?.classList.remove('active');
-                    basculerIcone(son, 'fa-volume-up', 'fa-volume-mute');
+        if (typeof setTurboSpeed === 'undefined') return;
+
+        const CHOICES = [
+            { value: 50,  label: '50%' },
+            { value: 100, label: '100%' },
+            { value: 200, label: '200%' },
+            { value: 400, label: '400%' },
+            { value: 0,   label: 'Max' },
+        ];
+        const labelFor = (speed) => speed === 0 ? 'Max' : speed + '%';
+
+        let menu = document.getElementById('turbo-menu');
+        if (!menu) {
+            menu = document.createElement('div');
+            menu.id = 'turbo-menu';
+            menu.className = 'turbo-menu';
+            menu.setAttribute('role', 'menu');
+            CHOICES.forEach(({ value, label }) => {
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.className = 'turbo-menu-item';
+                item.dataset.speed = String(value);
+                item.setAttribute('role', 'menuitemradio');
+                item.textContent = label;
+                menu.appendChild(item);
+            });
+            document.body.appendChild(menu);
+        }
+
+        const closeMenu = () => menu.classList.remove('open');
+
+        let badge = turbo.querySelector('.turbo-speed-badge');
+        if (!badge && turbo.querySelector('i')) {
+            badge = document.createElement('span');
+            badge.className = 'turbo-speed-badge';
+            badge.setAttribute('aria-hidden', 'true');
+            turbo.appendChild(badge);
+        }
+
+        const syncButton = () => {
+            const speed  = Config_Manager.turboSpeed;
+            const active = speed !== 100;
+            turbo.classList.toggle('turbo-on', active);
+            turbo.setAttribute('aria-haspopup', 'true');
+            turbo.setAttribute('aria-expanded', menu.classList.contains('open') ? 'true' : 'false');
+            turbo.setAttribute('title', 'Turbo ' + labelFor(speed) +
+                (active ? ' — cliquer pour changer' : ''));
+            if (badge) badge.textContent = active ? labelFor(speed) : '';
+            menu.querySelectorAll('.turbo-menu-item').forEach((item) => {
+                const on = Number(item.dataset.speed) === speed;
+                item.classList.toggle('active', on);
+                item.setAttribute('aria-checked', on ? 'true' : 'false');
+            });
+        };
+
+        if (menu.dataset.bound !== '1') {
+            menu.dataset.bound = '1';
+            menu.querySelectorAll('.turbo-menu-item').forEach((item) => {
+                item.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    setTurboSpeed(Number(item.dataset.speed));
+                    closeMenu();
+                    syncButton();
+                });
+            });
+            document.addEventListener('click', (e) => {
+                if (!menu.classList.contains('open')) return;
+                if (menu.contains(e.target) || turbo.contains(e.target)) return;
+                closeMenu();
+                syncButton();
+            });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && menu.classList.contains('open')) {
+                    closeMenu();
+                    syncButton();
                 }
+            });
+        }
+
+        brancher(turbo, 'click', function (e) {
+            e.stopPropagation();
+            if (menu.classList.contains('open')) {
+                closeMenu();
             } else {
-                this.classList.remove('turbo-on');
+                const r = turbo.getBoundingClientRect();
+                menu.style.left = Math.max(4, Math.min(r.left, window.innerWidth - 96)) + 'px';
+                menu.style.top  = (r.bottom + 4) + 'px';
+                menu.classList.add('open');
             }
+            syncButton();
         });
+
+        syncButton();
     },
 
     // ---------------------------------------------------------------------------
@@ -1331,11 +1446,24 @@ const UI_Manager = {
             }
         });
 
-        var _joystickOn = true;
-        brancher(document.querySelector('#btn-joystick'), 'click', function () {
+        var consoleMode = (typeof Config_Manager !== 'undefined' &&
+            typeof Config_Manager.isConsoleMode === 'function')
+            ? Config_Manager.isConsoleMode() : false;
+        var _joystickOn = (consoleMode && typeof getCookie === 'function')
+            ? (getCookie('joystick') !== 'false') : true;
+        if (typeof Config_Manager !== 'undefined') Config_Manager.joystickEnabled = _joystickOn;
+        const boutonJoystick = document.querySelector('#btn-joystick');
+        if (boutonJoystick) {
+            boutonJoystick.classList.toggle('disabled', !_joystickOn);
+            boutonJoystick.setAttribute('aria-pressed', _joystickOn ? 'true' : 'false');
+            boutonJoystick.setAttribute('title', jscpcT(_joystickOn ? 'Joystick clavier (actif)' : 'Joystick clavier (désactivé)'));
+        }
+        brancher(boutonJoystick, 'click', function () {
             _joystickOn = !_joystickOn;
             if (typeof Config_Manager !== 'undefined') Config_Manager.joystickEnabled = _joystickOn;
+            if (consoleMode && typeof setCookie === 'function') setCookie('joystick', _joystickOn, 365);
             const caseJoy = document.querySelector('#checkbox-joystick');
+            this.setAttribute('aria-pressed', _joystickOn ? 'true' : 'false');
             if (_joystickOn) {
                 caseJoy?.classList.add('active');
                 this.classList.remove('disabled');
@@ -1347,9 +1475,10 @@ const UI_Manager = {
             }
         });
 
-        // The initial state comes from the shared preference (`sound` cookie),
-        // not from a hard-coded `true`, so the icon matches the actual state.
-        var _soundOn = (typeof getCookie === 'function') ? (getCookie('sound') !== 'false') : true;
+        // Game / play pages start with sound on: the console's `sound`
+        // cookie is a console-only option and must not mute them.
+        var _soundOn = (consoleMode && typeof getCookie === 'function')
+            ? (getCookie('sound') !== 'false') : true;
         if (typeof Config_Manager !== 'undefined') Config_Manager.soundEnabled = _soundOn;
 
         const boutonSon = document.querySelector('#btn-sound');
@@ -1362,7 +1491,7 @@ const UI_Manager = {
         brancher(boutonSon, 'click', function () {
             _soundOn = !_soundOn;
             if (typeof Config_Manager !== 'undefined') Config_Manager.soundEnabled = _soundOn;
-            if (typeof setCookie === 'function') setCookie('sound', _soundOn, 365);
+            if (consoleMode && typeof setCookie === 'function') setCookie('sound', _soundOn, 365);
             const caseSon = document.querySelector('#checkbox-sound');
             if (_soundOn) {
                 this.classList.remove('muted');
@@ -1429,6 +1558,179 @@ const UI_Manager = {
         transport('#tape-rewind',  enArriere);
         transport('#tape-forward', enAvant(TC.STATE_FORWARD));
         transport('#tape-stop',    TC.STATE_STOP);
+    },
+
+    // ---------------------------------------------------------------------------
+    // Separate video window (WebGPU) and input replay tools
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Finds the toolbar/header host where an extra icon button can be inserted.
+     * Returns the fullscreen button when present so the new button sits just
+     * before it.
+     * @returns {{host: Element, anchor: Element|null}|null}
+     */
+    _extraToolAnchor() {
+        const fullscreen = document.querySelector('#btn-fullscreen');
+        if (fullscreen && fullscreen.parentNode) return { host: fullscreen.parentNode, anchor: fullscreen };
+        const config = document.querySelector('#checkbox-fullscreen');
+        if (config && config.parentNode) return { host: config.parentNode, anchor: config };
+        const toolbar = document.querySelector('.top-toolbar .tool-group, .header-right, .top-toolbar');
+        if (toolbar) return { host: toolbar, anchor: null };
+        return null;
+    },
+
+    /**
+     * Injects and wires the "separate screen window" toolbar button.
+     * The popup mirrors the current video output through WebGPU when available.
+     * @returns {void}
+     */
+    bindScreenWindowButton() {
+        if (typeof CPC_ScreenWindow === 'undefined' || document.getElementById('btn-screen-window')) return;
+        const place = this._extraToolAnchor();
+        if (!place) return;
+        const btn = document.createElement('button');
+        btn.id = 'btn-screen-window';
+        const inHeader = place.host.classList && place.host.classList.contains('header-right');
+        btn.className = inHeader ? 'btn-header' : 'icon-toggle';
+        btn.title = 'Écran dans une fenêtre séparée (WebGPU)';
+        btn.setAttribute('aria-pressed', 'false');
+        btn.innerHTML = '<i class="fas fa-tv"></i>';
+        if (place.anchor) place.host.insertBefore(btn, place.anchor);
+        else place.host.appendChild(btn);
+
+        const sync = (open) => {
+            btn.classList.toggle('active', !!open);
+            btn.setAttribute('aria-pressed', open ? 'true' : 'false');
+            btn.title = open ? 'Fermer la fenêtre d\'écran séparée'
+                             : 'Écran dans une fenêtre séparée (WebGPU)';
+        };
+        CPC_ScreenWindow.onState = sync;
+        brancher(btn, 'click', () => {
+            CPC_ScreenWindow.toggle();
+            sync(CPC_ScreenWindow.isOpen());
+        });
+    },
+
+    /**
+     * Injects a compact replay panel (record/replay/save/load keyboard and
+     * joystick input) and a toolbar button to open it.
+     * @returns {void}
+     */
+    bindReplayTools() {
+        if (typeof Input_Replay === 'undefined' || document.getElementById('replay-panel')) return;
+        const place = this._extraToolAnchor();
+        if (!place) return;
+        const inHeader = place.host.classList && place.host.classList.contains('header-right');
+
+        if (!document.getElementById('btn-replay-panel')) {
+            const toggle = document.createElement('button');
+            toggle.id = 'btn-replay-panel';
+            toggle.className = inHeader ? 'btn-header' : 'icon-toggle';
+            toggle.title = 'Replay clavier / joystick';
+            toggle.innerHTML = '<i class="fas fa-repeat"></i>';
+            if (place.anchor) place.host.insertBefore(toggle, place.anchor);
+            else place.host.appendChild(toggle);
+            brancher(toggle, 'click', () => {
+                const panel = document.getElementById('replay-panel');
+                if (!panel) return;
+                const show = panel.style.display === 'none' || !panel.style.display;
+                panel.style.display = show ? '' : 'none';
+                toggle.classList.toggle('active', show);
+            });
+        }
+
+        const panel = document.createElement('div');
+        panel.id = 'replay-panel';
+        panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:10001;display:none;' +
+            'min-width:250px;max-width:300px;padding:12px 14px;border-radius:10px;' +
+            'background:#1e1e2e;color:#cdd6f4;border:1px solid #45475a;' +
+            'box-shadow:0 10px 28px rgba(0,0,0,.5);font:13px system-ui,sans-serif;';
+        panel.innerHTML =
+            '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">' +
+                '<strong style="font-size:.82rem;letter-spacing:.03em">Replay clavier / joystick</strong>' +
+                '<button id="replay-close" title="Fermer" style="background:none;border:none;color:#a6adc8;cursor:pointer;font-size:1rem;line-height:1">×</button>' +
+            '</div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">' +
+                '<button id="replay-record" style="flex:1 1 100%;padding:7px 10px;border-radius:6px;cursor:pointer;background:#313244;color:#f38ba8;border:1px solid #45475a;font-weight:600">● Enregistrer</button>' +
+                '<button id="replay-play" style="flex:1 1 45%;padding:6px 8px;border-radius:6px;cursor:pointer;background:#313244;color:#a6e3a1;border:1px solid #45475a">▶ Rejouer</button>' +
+                '<button id="replay-save" style="flex:1 1 45%;padding:6px 8px;border-radius:6px;cursor:pointer;background:#313244;color:#cdd6f4;border:1px solid #45475a">Sauver</button>' +
+                '<button id="replay-load" style="flex:1 1 100%;padding:6px 8px;border-radius:6px;cursor:pointer;background:#313244;color:#cdd6f4;border:1px solid #45475a">Charger un replay (.json)</button>' +
+            '</div>' +
+            '<div id="replay-status" style="font-size:.74rem;color:#a6adc8;line-height:1.35">Aucun enregistrement</div>' +
+            '<input id="replay-file" type="file" accept=".json,application/json" style="display:none">';
+        document.body.appendChild(panel);
+
+        const recordBtn = panel.querySelector('#replay-record');
+        const playBtn   = panel.querySelector('#replay-play');
+        const saveBtn   = panel.querySelector('#replay-save');
+        const loadBtn   = panel.querySelector('#replay-load');
+        const fileInput = panel.querySelector('#replay-file');
+        const statusEl  = panel.querySelector('#replay-status');
+
+        const refresh = (message) => {
+            const state = Input_Replay.state;
+            const recording = state === 'recording';
+            const replaying = state === 'replaying';
+            recordBtn.textContent = recording ? '■ Arrêter' : '● Enregistrer';
+            recordBtn.disabled = replaying;
+            recordBtn.style.opacity = replaying ? '.5' : '1';
+            playBtn.textContent = replaying ? '■ Arrêter' : '▶ Rejouer';
+            playBtn.disabled = recording;
+            playBtn.style.opacity = recording ? '.5' : '1';
+            saveBtn.disabled = recording || replaying || !Input_Replay.hasRecording;
+            saveBtn.style.opacity = saveBtn.disabled ? '.5' : '1';
+            if (typeof message === 'string' && message) {
+                statusEl.textContent = message;
+            } else if (recording) {
+                statusEl.textContent = 'Enregistrement des entrées…';
+            } else if (replaying) {
+                statusEl.textContent = 'Relecture en cours…';
+            } else if (Input_Replay.hasRecording) {
+                statusEl.textContent = `${Input_Replay.durationSeconds.toFixed(2)} s, ${Input_Replay.events.length} entrée(s)`;
+            } else {
+                statusEl.textContent = 'Aucun enregistrement';
+            }
+        };
+
+        Input_Replay.onStatus = (message) => refresh(message);
+
+        brancher(recordBtn, 'click', () => {
+            if (Input_Replay.state === 'recording') Input_Replay.stopRecording();
+            else Input_Replay.startRecording();
+            refresh();
+        });
+        brancher(playBtn, 'click', () => {
+            if (Input_Replay.state === 'replaying') Input_Replay.stopReplay();
+            else Input_Replay.replay();
+            refresh();
+        });
+        brancher(saveBtn, 'click', () => { Input_Replay.download(); refresh(); });
+        brancher(loadBtn, 'click', () => fileInput.click());
+        brancher(fileInput, 'change', () => {
+            const file = fileInput.files && fileInput.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                try {
+                    const data = JSON.parse(String(reader.result));
+                    if (!Input_Replay.load(data)) {
+                        statusEl.textContent = 'Fichier replay invalide';
+                        return;
+                    }
+                    refresh();
+                } catch (e) {
+                    statusEl.textContent = 'Fichier replay invalide : ' + (e && e.message);
+                }
+            };
+            reader.readAsText(file);
+            fileInput.value = '';
+        });
+        brancher(panel.querySelector('#replay-close'), 'click', () => {
+            panel.style.display = 'none';
+            document.getElementById('btn-replay-panel')?.classList.remove('active');
+        });
+        refresh();
     },
 
     // ---------------------------------------------------------------------------

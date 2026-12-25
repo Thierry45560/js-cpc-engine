@@ -2,7 +2,7 @@
  * @file RendererFactory.js
  * @module RendererFactory
  *
- * Automatic renderer selection for the JS CPC emulator.
+ * Automatic renderer selection for the JS-CPC emulator.
  * Registered as a global on `window.RendererFactory`.
  * Compatible with a plain `<script src="…">` include — no module bundler required.
  *

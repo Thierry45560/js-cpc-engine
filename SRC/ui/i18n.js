@@ -1,13 +1,13 @@
 /**
  * @file        i18n.js
- * @description Traduction des libellés de l'interface émulateur.
- *              Les pages anglaises ou espagnoles injectent, avant ce script :
+ * @description Translation of the emulator UI labels.
+ *              English and Spanish pages inject, before this script:
  *                window.JSCPC_LANG   = 'en' | 'es';
- *                window.JSCPC_UI_EN  = { "libellé FR": "English label", … };
- *                window.JSCPC_UI_ES  = { "libellé FR": "Etiqueta en español", … };
- *              Sans ces objets, jscpcT()/jscpcF() renvoient le texte français :
- *              le comportement des pages FR est inchangé.
- * @project     JS CPC V2 — The Amstrad in your browser
+ *                window.JSCPC_UI_EN  = { "<French UI label>": "English label", … };
+ *                window.JSCPC_UI_ES  = { "<French UI label>": "Etiqueta en español", … };
+ *              Without these objects, jscpcT()/jscpcF() return the French text:
+ *              FR pages behave as before.
+ * @project     JS-CPC V2 — The Amstrad in your browser
  */
 
 'use strict';
@@ -20,19 +20,21 @@
     else if (lang === 'es') dict = window.JSCPC_UI_ES || null;
 
     /**
-     * Traduit un libellé français dans la langue de la page (EN/ES sinon FR).
-     * @param {string} fr Libellé source, utilisé comme clé.
+     * Translates a French label into the page language (EN/ES, otherwise FR).
+     * @param {string} fr Source label, used as the key.
      * @returns {string}
      */
     window.jscpcT = function (fr) {
-        if (!dict) return fr;
-        return Object.prototype.hasOwnProperty.call(dict, fr) ? dict[fr] : fr;
+        if (!dict || !Object.prototype.hasOwnProperty.call(dict, fr)) return fr;
+        var value = dict[fr];
+        if (Array.isArray(value)) value = value[0];
+        return typeof value === 'string' ? value : fr;
     };
 
     /**
-     * Traduit puis remplace les jetons {nom} par leur valeur.
-     * @param {string} fr   Libellé source (clé du dictionnaire).
-     * @param {Object} vars Valeurs des jetons.
+     * Translates then replaces the {name} tokens with their values.
+     * @param {string} fr   Source label (dictionary key).
+     * @param {Object} vars Token values.
      * @returns {string}
      */
     window.jscpcF = function (fr, vars) {

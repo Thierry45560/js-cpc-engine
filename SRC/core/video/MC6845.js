@@ -53,6 +53,7 @@ const DEFAULT_CRTC = {
     boot_cpc6128:  'type2',
     boot_464plus:  'type3',
     boot_6128plus: 'type3',
+    boot_gx4000:   'type3',
 };
 
 
@@ -137,6 +138,60 @@ const CRTC_Manager = {
      * @type {number}
      */
     r9_mra : 0,
+
+    /**
+     * R4 value captured when the beam entered the last character (C0 == R0).
+     * Type1 (UM6845R) compares C9/R9 and C4/R4 at C0 == R0 *before* an OUT issued
+     * during that same character takes effect: a write landing on C0 == R0 must
+     * not change the line that is ending. Types 0/2 already use their latched
+     * r4_vt/r9_mra mirrors for that purpose.
+     * @type {number}
+     */
+    endR4   : 0,
+    /** @type {number} R9 captured on entering the last character (see endR4). */
+    endR9   : 0,
+    /** @type {boolean} Type1: VMA reloaded from R12/R13 during R4=0 adjustment. */
+    vmaAdjFromR12 : false,
+    /** @type {boolean} Type2: current line recognized as the last line of the frame. */
+    c2LastLine : false,
+    /** @type {boolean} Type2: last-line condition may still be evaluated during this line. */
+    c2LastLineMgmt : false,
+    /** @type {boolean} Type2: last-line condition was true at the last char of previous HSYNC. */
+    c2PrevLastLine : false,
+    /** @type {boolean} Type0: current line recognized as the last line of the frame. */
+    c0LastLine : false,
+    /** @type {boolean} Type0: last-line state sampled at C0 == 0 before C0 == 1 updates. */
+    c0LastLineAt0 : false,
+    /** @type {boolean} Type0: vertical adjustment (R5) active/first adjustment line. */
+    c0Addl : false,
+    /** @type {boolean} Type0: vertical adjustment was already running before this line. */
+    c0AddlRunning : false,
+    /** @type {number|null} Type0: previous R4 when written on C0 == R0. */
+    c0LateR4 : null,
+    /** @type {boolean} Type0: R9 written on C0 == R0. */
+    c0LateR9 : false,
+    /** @type {boolean} Type0: current frame parity (false = even, true = odd). */
+    c0ParityFrame : false,
+    /** @type {boolean} Type0: anticipated next frame parity (PariteR6). */
+    c0ParityR6 : false,
+    /** @type {boolean} Type0: mid-line VSync pending on an even interlace frame. */
+    c0MidVsync : false,
+    /** @type {boolean} Type0: one extra interlace scanline is being emitted. */
+    c0InterlaceExtraLine : false,
+    /** @type {boolean} Type0: IVM comparison active for the current line (latched at C0=0). */
+    c0IvmState : false,
+    /** @type {Function|null} Type0: effective maximum C9 value for the current mode. */
+    c0MaxC9 : null,
+    /** @type {Function|null} Type0: post-vcc-increment parity/VSync helper. */
+    c0AfterVccIncrement : null,
+    /**
+     * True when the comparison of the ending line was made before an OUT that
+     * lands on C0 == R0 (see endR4). Only the last line of a frame behaves that
+     * way; on any other line an OUT issued during the last character is seen by
+     * the end-of-line comparison, as on the real UM6845R.
+     * @type {boolean}
+     */
+    lineEndLatched : false,
 
     /**
      * Vertical Character Counter — counts complete character rows (0 → R4).
@@ -244,6 +299,24 @@ const CRTC_Manager = {
     internalState3: 0,
 
     /**
+     * Type3/4 register I/O delay: one microsecond between the OUT and the
+     * effective register update. Writes are queued by `writePort` and flushed
+     * at the end of the next character tick.
+     * @type {boolean}
+     */
+    crtcIoDelay   : false,
+    /** @type {number[]} Pending select/write port operations for delayed I/O. */
+    _crtcIoPending: [],
+    /**
+     * Type1 RFD (Rupture For Dummies) state: when set, the video address is
+     * reloaded from R12/R13 at the start of every raster line.
+     * @type {boolean}
+     */
+    rfdActive     : false,
+    /** True when the last tick wrapped the line at C0 == R0 (for RFD timing). */
+    _tickWrappedToR0: false,
+
+    /**
      * Per-register write-mask array injected by the active CRTC type.
      * Bits set to 0 are read-only or unimplemented on that hardware variant.
      * @type {Uint8Array|null}
@@ -331,6 +404,26 @@ const CRTC_Manager = {
         this.maRow = this.internalState1 = this.startAddress = 0;
         this.internalState2 = false;
         this.internalState3 = 0;
+        this.endR4 = this.endR9 = 0;
+        this.lineEndLatched = false;
+        this.vmaAdjFromR12 = false;
+        this.c2LastLine = false;
+        this.c2LastLineMgmt = false;
+        this.c2PrevLastLine = false;
+        this.c0LastLine = false;
+        this.c0LastLineAt0 = false;
+        this.c0Addl = false;
+        this.c0AddlRunning = false;
+        this.c0LateR4 = null;
+        this.c0LateR9 = false;
+        this.c0ParityFrame = false;
+        this.c0ParityR6 = false;
+        this.c0MidVsync = false;
+        this.c0InterlaceExtraLine = false;
+        this.c0IvmState = false;
+        this.rfdActive = false;
+        this._tickWrappedToR0 = false;
+        this._crtcIoPending.length = 0;
     },
 
     /**
@@ -358,10 +451,14 @@ const CRTC_Manager = {
      * @param {number} data - 8-bit value to write.
      */
     writePort(addr, data) {
-        switch ((addr >>> 8) & 0x43) {
-            case 0: this.select(data); break;
-            case 1: this.write(data);  break;
+        const op = (addr >>> 8) & 0x43;
+        if (op !== 0 && op !== 1) return;
+        if (this.crtcIoDelay) {
+            this._crtcIoPending.push(op, data);
+            return;
         }
+        if (op === 0) this.select(data);
+        else          this.write(data);
     },
 
     /**
@@ -382,6 +479,10 @@ const CRTC_Manager = {
         this.updateHsync   = crtcType.updateHsync;
         this.checkHsync    = crtcType.checkHsync;
         this.renderBorder  = crtcType.renderBorder;
+        this.c0MaxC9 = crtcType.c0MaxC9 || null;
+        this.c0AfterVccIncrement = crtcType.c0AfterVccIncrement || null;
+        this.crtcIoDelay = (crtcType === CRTC_Type3);
+        this._crtcIoPending.length = 0;
     }
 };
 
@@ -422,6 +523,35 @@ const CRTC_Type0 = {
     },
 
     /**
+     * Effective maximum C9 value. In Type0 IVM with an even R9 (R9 = N-2),
+     * C9 only counts the lines of the current frame parity, so the hardware
+     * comparison is (C9 * 2) | parity == R9 | parity, i.e. C9 reaches R9 / 2.
+     * @returns {number}
+     */
+    c0MaxC9() {
+        const r9 = this.registers[9];
+        return ((this.registers[8] & 3) === 3 && (r9 & 1) === 0) ? (r9 >>> 1) : r9;
+    },
+
+    /**
+     * Updates frame-parity anticipation and VSync gating after C4 is incremented.
+     */
+    c0AfterVccIncrement() {
+        if (this.vcc === this.registers[6]) {
+            this.vdisp = true;
+            this.c0ParityR6 = !this.c0ParityFrame;
+        }
+        if (this.vcc === this.registers[7] && this.vsc_counter === 0) {
+            if ((this.registers[8] & 3) !== 0) {
+                if (this.c0ParityFrame) this.c0MidVsync = true;
+                else this.vsyncActive = true;
+            } else {
+                this.vsyncActive = true;
+            }
+        }
+    },
+
+    /**
      * Writes a value to the currently selected register, masked by `crtcMasks`.
      * Side effects:
      *   - R0: updates `charWidth` pre-computation (R0 >> 1).
@@ -431,14 +561,48 @@ const CRTC_Type0 = {
      * @param {number} val - 8-bit value to write.
      */
     write(val) {
-        if (this.selectedRegister < 18) {
-            this.registers[this.selectedRegister] = val & this.crtcMasks[this.selectedRegister];
+        const reg = this.selectedRegister;
+        const oldVal = reg < 18 ? this.registers[reg] : 0;
+        if (reg < 18) {
+            this.registers[reg] = val & this.crtcMasks[reg];
         }
-        switch (this.selectedRegister) {
+        const newVal = reg < 18 ? this.registers[reg] : 0;
+        switch (reg) {
             case 0: this.charWidth = this.registers[0] >>> 1; break;
             case 6: if (this.vcc === this.registers[6]) this.vdisp = true;  break;
-            case 7: if (this.vcc === this.registers[7]) this.vsyncActive = true; break;
+            case 7:
+                // In interlace modes VSync is gated by the line start/parity;
+                // writing R7 equal to the current C4 does not fire it immediately.
+                if ((this.registers[8] & 3) === 0 && this.vcc === this.registers[7]) this.vsyncActive = true;
+                break;
             case 8: this.interlaceMode = val & 1; break;
+        }
+        if (reg === 5 && newVal === 0 && this.c0Addl && !this.c0AddlRunning) {
+            // Setting R5 to 0 on the last line cancels the pending adjustment.
+            // Once an adjustment line is running, the write is compared normally
+            // with C9+1, so C9 can wrap around until it reaches the new R5.
+            this.c0Addl = false;
+            this.c0AddlRunning = false;
+            this.c0LastLine = (this.vcc === this.registers[4] && this.vlc_crtc === this.c0MaxC9());
+        }
+        if (reg === 4 || reg === 9) {
+            const h = this.hcc_counter;
+            // Last Line is still evaluated on C0 == 0 and C0 == 1.
+            if (h < 2) {
+                if (!this.c0Addl && this.c0LastLineAt0 && h === 1
+                    && ((reg === 4 && newVal !== this.vcc) || (reg === 9 && newVal !== this.vlc_crtc))) {
+                    // Changing R4/R9 on C0 == 1 of a last line starts vertical adjustment.
+                    this.c0Addl = true;
+                    this.c0AddlRunning = false;
+                    this.c0LastLine = false;
+                } else if (!this.c0Addl) {
+                    this.c0LastLine = (this.vcc === this.registers[4] && this.vlc_crtc === this.c0MaxC9());
+                }
+            } else if (h === this.registers[0]) {
+                // Writes landing on the final character have special late effects.
+                if (reg === 4) this.c0LateR4 = oldVal;
+                else this.c0LateR9 = true;
+            }
         }
     },
 
@@ -478,30 +642,108 @@ const CRTC_Type0 = {
                 this.vsc_counter = 0;
             }
         }
-        if (this.vblankActive) {
-            this.vtac_counter = (this.vtac_counter + 1) & 31;
-        } else if (this.vlc_crtc === this.r9_mra && this.vcc === this.r4_vt) {
-            this.vblankActive = true;
-            this.vtac_counter = 0;
+        let resetFrame = false;
+        const maxC9 = this.c0MaxC9();
+        const extraInterlace = ((this.registers[8] & 3) !== 0) && !this.c0ParityR6;
+        if (this.c0InterlaceExtraLine) {
+            // The extra interlace line of an even frame has just elapsed.
+            this.c0InterlaceExtraLine = false;
+            this.c0Addl = false;
+            resetFrame = true;
+        } else if (this.c0Addl) {
+            if (this.c0LateR9 && !this.c0AddlRunning
+                && this.vcc === this.registers[4]) {
+                // R9 written on C0 == R0: C4 increments once and C9 increments,
+                // unless R4 was also changed on that position (C4<>R4 then).
+                this.vcc = (this.vcc + 1) & 127;
+                this.vlc_crtc = (this.vlc_crtc + 1) & 31;
+                this.c0AfterVccIncrement();
+            } else {
+                const r4 = (this.c0LateR4 !== null) ? this.c0LateR4 : this.registers[4];
+                if (this.vcc === r4) {
+                    if (this.vlc_crtc === maxC9) {
+                        this.vlc_crtc = 0;
+                        if (this.registers[5] === 0) {
+                            if (extraInterlace) {
+                                this.c0InterlaceExtraLine = true;
+                            } else {
+                                resetFrame = true;
+                                this.c0Addl = false;
+                            }
+                        } else {
+                            this.vcc = (this.vcc + 1) & 127;
+                            this.c0AfterVccIncrement();
+                        }
+                    } else {
+                        this.vlc_crtc = (this.vlc_crtc + 1) & 31;
+                    }
+                } else {
+                    const nextC9 = (this.vlc_crtc + 1) & 31;
+                    if (nextC9 === this.registers[5]) {
+                        if (extraInterlace) {
+                            this.c0InterlaceExtraLine = true;
+                        } else {
+                            resetFrame = true;
+                            this.c0Addl = false;
+                        }
+                    } else {
+                        this.vlc_crtc = nextC9;
+                    }
+                }
+            }
+        } else if (this.c0LastLine) {
+            resetFrame = true;
+        } else {
+            const targetIvm = (this.registers[8] & 3) === 3;
+            // Internal c0ParityFrame is true for a pair (even) frame.
+            const par = this.c0ParityFrame ? 0 : 1;
+            let advance = false;
+            if (targetIvm !== this.c0IvmState) {
+                if (targetIvm) {
+                    // Entering IVM: the line where R8 passes to 3 compares raw C9
+                    // with (R9 or ParityFrame); an odd parity can make it overflow.
+                    advance = (this.vlc_crtc === ((this.registers[9] | par) & 31));
+                } else {
+                    // Leaving IVM: compare C9.VMA with R9 without parity.
+                    advance = ((((this.vlc_crtc * 2) | par) & 31) === this.registers[9]);
+                }
+                this.c0IvmState = targetIvm;
+            } else if (targetIvm) {
+                advance = ((((this.vlc_crtc * 2) | par) & 31)
+                    === ((this.registers[9] | par) & 31));
+            } else {
+                advance = (this.vlc_crtc === this.registers[9]);
+            }
+            if (advance) {
+                this.vlc_crtc = 0;
+                this.vcc = (this.vcc + 1) & 127;
+                this.c0AfterVccIncrement();
+            } else {
+                this.vlc_crtc = (this.vlc_crtc + 1) & 31;
+            }
         }
-        if (this.vblankActive && this.vtac_counter === this.r5_vta) {
-            this.vblankActive = false;
+
+        if (resetFrame) {
+            this.c0ParityFrame = this.c0ParityR6;
+            this.c0InterlaceExtraLine = false;
+            this.c0MidVsync = false;
             this.vlc_crtc     = 0;
             this.startAddress = (this.registers[12] << 8) | this.registers[13];
             this.vdisp        = (this.registers[6] === 0);
             if (this.vcc !== 0) {
                 this.vcc = 0;
-                if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
+                this.c0AfterVccIncrement();
             }
-        } else if (this.vlc_crtc === this.registers[9]) {
-            this.vlc_crtc = 0;
-            this.vcc = (this.vcc + 1) & 127;
-            if (this.vcc === this.registers[6]) this.vdisp = true;
-            if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
-        } else {
-            this.vlc_crtc = (this.vlc_crtc + 1) & 31;
         }
+        this.c0AddlRunning = this.c0Addl;
+        this.c0LateR4 = null;
+        this.c0LateR9 = false;
+        this.vblankActive = this.c0Addl;
+        this.vtac_counter = 0;
 
+        // Evaluate Last Line at C0 == 0 for the new line.
+        this.c0LastLine = (this.vcc === this.registers[4] && this.vlc_crtc === maxC9);
+        this.c0LastLineAt0 = this.c0LastLine;
         this.maRow  = this.startAddress;
         this.r4_vt  = this.registers[4];
         this.r5_vta = this.registers[5];
@@ -517,17 +759,37 @@ const CRTC_Type0 = {
      * At hcc == R1: asserts hdisp (beam enters the horizontal display window).
      */
     tick() {
-        if (this.hcc_counter === this.registers[0]) {
+        // Compare with >= (like Type3/4): when R0 is lowered while C0 is at
+        // or past the new value (PHX outro DistoScroll), the line must wrap on
+        // the next character clock instead of running to 255.
+        if (this.hcc_counter >= this.registers[0]) {
             this.updateVertical();
-            if ((this.registers[8] & 3) === 3 && this.vlc_crtc === 0
-                && this.vcc === this.registers[7] && this.vsc_counter === 0) {
-                this.vsyncActive = true;
-            }
             this.hcc_counter = 0;
             this.hdisp = false;
         } else {
             this.hcc_counter = (this.hcc_counter + 1) & 255;
             this.maRow = (this.maRow + 1) & 0x3FFF;
+        }
+        if (this.c0MidVsync && this.hcc_counter === (this.registers[0] >> 1)) {
+            this.vsyncActive = true;
+            this.c0MidVsync = false;
+        }
+        if (this.hcc_counter === 1) {
+            if (!this.c0Addl) {
+                const maxC9 = this.c0MaxC9();
+                this.c0LastLine = (this.vcc === this.registers[4] && this.vlc_crtc === maxC9);
+            }
+        } else if (this.hcc_counter === 2) {
+            if (!this.c0Addl && this.c0LastLine) {
+                const maxC9 = this.c0MaxC9();
+                const interlaceLine = ((this.registers[8] & 3) !== 0) && !this.c0ParityR6
+                    && (this.vcc === this.registers[4] && this.vlc_crtc === maxC9);
+                if (this.registers[5] > 0 || interlaceLine) {
+                    this.c0Addl = true;
+                    this.c0AddlRunning = false;
+                    this.c0LastLine = false;
+                }
+            }
         }
         if (this.hcc_counter === this.registers[1]) this.hdisp = true;
     },
@@ -542,7 +804,7 @@ const CRTC_Type0 = {
      *   0x30 — force border always (border = true)
      */
     renderBorder() {
-        if (this.hcc_counter === this.registers[1] && this.vlc_crtc === this.registers[9]) {
+        if (this.hcc_counter === this.registers[1] && this.vlc_crtc === this.c0MaxC9()) {
             this.startAddress = this.maRow;
         }
         this.border3 = this.border2;
@@ -630,14 +892,23 @@ const CRTC_Type1 = {
      * @param {number} val - 8-bit data value.
      */
     write(val) {
-        if (this.selectedRegister < 18) {
-            this.registers[this.selectedRegister] = val & this.crtcMasks[this.selectedRegister];
+        const reg = this.selectedRegister;
+        const oldVal = reg < 18 ? this.registers[reg] : 0;
+        if (reg < 18) {
+            this.registers[reg] = val & this.crtcMasks[reg];
         }
-        switch (this.selectedRegister) {
+        switch (reg) {
             case 0: this.charWidth = this.registers[0] >>> 1; break;
             case 6: if (this.vcc === this.registers[6]) this.vdisp = true; break;
             case 7: if (this.vcc === this.registers[7]) this.vsyncActive = true; break;
             case 8: this.interlaceMode = val & 1; break;
+        }
+        // RFD on CRTC 1: R5 updated from 0 to a non-zero value at C0 == R0.
+        // The write can land just after the wrap in the I/O phase of the tick.
+        if (reg === 5 && oldVal === 0 && this.registers[5] !== 0
+            && (this.hcc_counter === this.registers[0]
+                || (this.hcc_counter === 0 && this._tickWrappedToR0))) {
+            this.rfdActive = true;
         }
     },
 
@@ -668,25 +939,30 @@ const CRTC_Type1 = {
      * rather than being snapshotted at frame end like Type0/2.
      */
     updateVertical() {
+        const r4 = this.lineEndLatched ? this.endR4 : this.registers[4];
+        const r9 = this.lineEndLatched ? this.endR9 : this.registers[9];
         if (this.vsyncActive) {
             this.vsc_counter = (this.vsc_counter + 1) & 15;
             if (this.vsc_counter === 0) { this.vsyncActive = false; this.vsc_counter = 0; }
         }
         if (this.vblankActive) {
             this.vtac_counter = (this.vtac_counter + 1) & 31;
-        } else if (this.vlc_crtc === this.registers[9] && this.vcc === this.registers[4]) {
+        } else if (this.vlc_crtc === r9 && this.vcc === r4) {
             this.vblankActive = true;
             this.vtac_counter = 0;
         }
         if (this.vblankActive && this.vtac_counter === this.registers[5]) {
             this.vblankActive = false;
             this.vlc_crtc     = 0;
+            this.rfdActive    = false;
             this.vdisp        = (this.registers[6] === 0);
             if (this.vcc !== 0) {
                 this.vcc = 0;
                 if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
             }
         } else if (this.vlc_crtc === this.registers[9]) {
+            // Last-line detection above keeps the latched R4/R9 for a write on
+            // C0 == R0, but the C9 -> C4 count uses the current R9 value.
             this.vlc_crtc = 0;
             this.vcc = (this.vcc + 1) & 127;
             if (this.vcc === this.registers[6]) this.vdisp = true;
@@ -694,7 +970,11 @@ const CRTC_Type1 = {
         } else {
             this.vlc_crtc = (this.vlc_crtc + 1) & 31;
         }
-        this.maRow = (this.vcc === 0)
+        // When additional management starts from C4=0 (R4=0), VMA is still
+        // reloaded from R12/R13 during the C4=1 adjustment lines instead of
+        // VMA' (startAddress), unless R4 was written > 0 on C0 == R0.
+        this.vmaAdjFromR12 = this.vblankActive && this.vcc === 1 && this.registers[4] === 0;
+        this.maRow = (this.vcc === 0 || this.vmaAdjFromR12 || this.rfdActive)
             ? ((this.registers[12] << 8) | this.registers[13])
             : this.startAddress;
         this.vlc = this.vlc_crtc;
@@ -706,7 +986,9 @@ const CRTC_Type1 = {
      * the doubled field rate, and an extra VSync check is performed.
      */
     tick() {
-        if (this.hcc_counter === this.registers[0]) {
+        this._tickWrappedToR0 = false;
+        // Type1: lowering R0 below C0 must wrap on the next tick (same as Type0/3).
+        if (this.hcc_counter >= this.registers[0]) {
             this.updateVertical();
             if (this.registers[8] === 3) {
                 this.updateVertical();
@@ -716,9 +998,17 @@ const CRTC_Type1 = {
             }
             this.hcc_counter = 0;
             this.hdisp = false;
+            this._tickWrappedToR0 = true;
         } else {
             this.hcc_counter = (this.hcc_counter + 1) & 255;
             this.maRow = (this.maRow + 1) & 0x3FFF;
+            if (this.hcc_counter === this.registers[0]) {
+                this.lineEndLatched = (this.vcc === this.registers[4] && this.vlc_crtc === this.registers[9]);
+                if (this.lineEndLatched) {
+                    this.endR4 = this.registers[4];
+                    this.endR9 = this.registers[9];
+                }
+            }
         }
         if (this.hcc_counter === this.registers[1]) this.hdisp = true;
     },
@@ -729,10 +1019,12 @@ const CRTC_Type1 = {
      * border = hdisp OR vdisp OR (R6 == 0, meaning no vertical display area defined).
      */
     renderBorder() {
-        if (this.hcc_counter === this.registers[1] && this.vlc_crtc === this.registers[9]) {
+        if (this.hcc_counter === this.registers[1] && this.vlc_crtc === this.registers[9]
+            && !this.vmaAdjFromR12) {
             this.startAddress = this.maRow;
         }
         this.border = this.hdisp || this.vdisp || (this.registers[6] === 0);
+        this._tickWrappedToR0 = false;
     },
 
     /**
@@ -805,6 +1097,16 @@ const CRTC_Type2 = {
             case 7: if (this.vcc === this.registers[7]) this.vsyncActive = true; break;
             case 8: this.interlaceMode = val & 1; break;
         }
+        // CRTC 2 last-line re-evaluation on R4/R9 updates (§12.4.1).
+        // Once armed during a line, Last Line can no longer be cancelled.
+        if (this.selectedRegister === 4 || this.selectedRegister === 9) {
+            const cond = (this.vcc === this.registers[4] && this.vlc_crtc === this.registers[9]);
+            if (this.selectedRegister === 4 && this.hcc_counter === 0) {
+                if (this.c2LastLineMgmt) this.c2LastLine = cond;
+            } else if (this.c2LastLineMgmt && !this.c2LastLine && !(this.selectedRegister === 9 && this.hcc_counter === 0)) {
+                this.c2LastLine = cond;
+            }
+        }
     },
 
     /**
@@ -831,6 +1133,7 @@ const CRTC_Type2 = {
      * R4/R5/R9 mirrors are snapshotted at frame end (same as Type0).
      */
     updateVertical() {
+        const curLast = this.c2LastLine;
         if (this.vsyncActive) {
             this.vsc_counter = (this.vsc_counter + 1) & 15;
             if (this.vsc_counter === (this.registers[3] >>> 4)) {
@@ -840,11 +1143,8 @@ const CRTC_Type2 = {
         }
         if (this.vblankActive) {
             this.vtac_counter = (this.vtac_counter + 1) & 31;
-        } else if (this.vlc_crtc === this.r9_mra && this.vcc === this.r4_vt) {
-            this.vblankActive = true;
-            this.vtac_counter = 0;
         }
-        if (this.vblankActive && this.vtac_counter === this.r5_vta) {
+        if (this.vblankActive && this.vtac_counter === this.registers[5]) {
             this.vblankActive = false;
             this.vlc_crtc     = 0;
             this.startAddress = (this.registers[12] << 8) | this.registers[13];
@@ -853,6 +1153,35 @@ const CRTC_Type2 = {
                 this.vcc = 0;
                 if (this.vcc === this.registers[7] && this.vsc_counter === 0 && !this.hsyncActive) {
                     this.vsyncActive = true;
+                }
+            }
+        } else if (curLast && !this.vblankActive) {
+            // Once vertical adjustment is active, Last Line must not re-arm
+            // and cancel it when C9 reaches the updated R9 (e.g. R5=0).
+            if (this.registers[5] > 0) {
+                if (!this.vblankActive) {
+                    this.vblankActive = true;
+                    this.vtac_counter = 0;
+                }
+                if (this.vlc_crtc === this.registers[9]) {
+                    this.vlc_crtc = 0;
+                    this.vcc = (this.vcc + 1) & 127;
+                    if (this.vcc === this.registers[6]) this.vdisp = true;
+                    if (this.vcc === this.registers[7] && this.vsc_counter === 0 && !this.hsyncActive) {
+                        this.vsyncActive = true;
+                    }
+                } else {
+                    this.vlc_crtc = (this.vlc_crtc + 1) & 31;
+                }
+            } else {
+                this.vlc_crtc     = 0;
+                this.startAddress = (this.registers[12] << 8) | this.registers[13];
+                this.vdisp        = (this.registers[6] === 0);
+                if (this.vcc !== 0) {
+                    this.vcc = 0;
+                    if (this.vcc === this.registers[7] && this.vsc_counter === 0 && !this.hsyncActive) {
+                        this.vsyncActive = true;
+                    }
                 }
             }
         } else if (this.vlc_crtc === this.registers[9]) {
@@ -865,6 +1194,14 @@ const CRTC_Type2 = {
         } else {
             this.vlc_crtc = (this.vlc_crtc + 1) & 31;
         }
+        // Evaluate Last Line at C0 == 0 for the new line. The comparison uses
+        // the counters just reached and the current registers; a Last Line
+        // condition still true on the last character of the previous HSYNC
+        // (Previous Last Line), or an HSYNC starting on C0 == 0, prevents
+        // arming it.
+        this.c2LastLine = (this.vcc === this.registers[4] && this.vlc_crtc === this.registers[9]
+            && !this.c2PrevLastLine && this.registers[2] !== 0);
+        this.c2LastLineMgmt = !(this.vcc === 0 && this.vlc_crtc === 0) && !this.c2PrevLastLine;
         this.maRow  = this.startAddress;
         this.r4_vt  = this.registers[4];
         this.r5_vta = this.registers[5];
@@ -893,6 +1230,17 @@ const CRTC_Type2 = {
         } else {
             this.hcc_counter = (this.hcc_counter + 1) & 255;
             this.maRow = (this.maRow + 1) & 0x3FFF;
+        }
+        // CRTC 2 evaluates Previous Last Line on the last character of HSYNC
+        // (C0 = R2 + R3 - 1), provided an HSYNC occurs (R3 != 0).
+        if (this.registers[3] !== 0
+            && this.hcc_counter === ((this.registers[2] + this.registers[3] - 1) & 255)) {
+            if (this.vcc === this.registers[4] && this.vlc_crtc === this.registers[9]) {
+                this.c2PrevLastLine = true;
+            } else {
+                this.c2PrevLastLine = false;
+                this.c2LastLineMgmt = true;
+            }
         }
         if (this.hcc_counter === this.registers[1]) this.hdisp = true;
     },
@@ -971,7 +1319,10 @@ const CRTC_Type3 = {
 
     /**
      * Writes to the selected register.
-     * Note: R7 has no write side-effect in Type3; VSync is triggered via updateVertical only.
+     * R7: on CRTC 3/4 VSync starts when C4 = R7 with C9 = 0 and C0 = 0. On
+     * CRTC 4 (classic CPC Type 3) writing R7 with the current C4 starts VSync
+     * immediately regardless of C9/C0 (CPCEC crtc_table_send case 7); on the
+     * CRTC 3 of CPC+ machines the write still needs C0 = C9 = 0 (PHX outro).
      * @param {number} val - 8-bit data value.
      */
     write(val) {
@@ -981,6 +1332,14 @@ const CRTC_Type3 = {
         switch (this.selectedRegister) {
             case 0: this.charWidth = this.registers[0] >>> 1; break;
             case 6: if (this.vcc === this.registers[6]) this.vdisp = true; break;
+            case 7:
+                if (!this.vsyncActive && this.vcc === this.registers[7]
+                    && (this.machineType < 4
+                        || (this.hcc_counter === 0 && this.vlc_crtc === 0))) {
+                    this.vsyncActive = true;
+                    this.vsc_counter = 0;
+                }
+                break;
             case 8: this.interlaceMode = val & 1; break;
         }
     },
@@ -1044,13 +1403,16 @@ const CRTC_Type3 = {
                 this.vsc_counter = 0;
             }
         }
+        // CRTC 3/4 compares C9 with R9 using >= (not equality): lowering R9
+        // below the current C9 makes C9 wrap to 0 on the next line instead of
+        // overflowing to 31 (Compendium §10.3.4.1).
         if (this.vblankActive) {
             this.vtac_counter = (this.vtac_counter + 1) & 31;
-        } else if (this.vlc_crtc === this.r9_mra && this.vcc === this.r4_vt) {
+        } else if (this.vlc_crtc >= this.registers[9] && this.vcc === this.registers[4]) {
             this.vblankActive = true;
             this.vtac_counter = 0;
         }
-        if (this.vblankActive && this.vtac_counter === this.r5_vta) {
+        if (this.vblankActive && this.vtac_counter === this.registers[5]) {
             this.vblankActive = false;
             this.vlc_crtc     = 0;
             this.startAddress = (this.registers[12] << 8) | this.registers[13];
@@ -1059,13 +1421,24 @@ const CRTC_Type3 = {
                 this.vcc = 0;
                 if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
             }
-        } else if (this.vlc_crtc === this.registers[9]) {
+        } else if (this.vlc_crtc >= this.registers[9]) {
             this.vlc_crtc = 0;
-            this.vcc = (this.vcc + 1) & 127;
-            if (this.vcc === this.registers[6]) this.vdisp = true;
-            if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
+            // CRTC 3/4: C4 is not incremented during vertical total adjust.
+            if (!this.vblankActive) {
+                this.vcc = (this.vcc + 1) & 127;
+                if (this.vcc === this.registers[6]) this.vdisp = true;
+                if (this.vcc === this.registers[7] && this.vsc_counter === 0) this.vsyncActive = true;
+            }
         } else {
             this.vlc_crtc = (this.vlc_crtc + 1) & 31;
+        }
+        // CRTC 3/4: VSync starts when C4 = R7 on C9 = 0 (C0 = 0 at the next
+        // line start), including C4 = R7 = 0 after the frame wrap
+        // (Compendium §16.4.4; no re-entrance lock on Type 3/4, §16.3).
+        if (!this.vsyncActive && !this.vblankActive
+            && this.vcc === this.registers[7] && this.vlc_crtc === 0) {
+            this.vsyncActive = true;
+            this.vsc_counter = 0;
         }
         this.maRow  = this.startAddress;
         this.r4_vt  = this.registers[4];
@@ -1082,7 +1455,15 @@ const CRTC_Type3 = {
      *     redirects maRow and startAddress to the ASIC split-screen start address.
      */
     tick() {
-        if (this.hcc_counter === this.registers[0]) {
+        if (this.registers[0] === 0) {
+            // R0=0 on CRTC 3/4: C0 stays at 0 and the vertical counters are
+            // not advanced until R0 becomes non-zero again (Compendium §13.5
+            // and §13.8; the demo uses this as a 1 µs C0=0 hold).
+            this.hcc_counter = 0;
+        } else if (this.hcc_counter >= this.registers[0]) {
+            // CRTC 3/4 compares C0 with R0 using >= (Compendium §10.3.4.1,
+            // CPCEC crtc_table_send): lowering R0 below the current C0 must
+            // wrap on the next clock instead of running to 255 (PHX outro).
             this.updateVertical();
             if ((this.registers[8] & 3) === 3) {
                 this.updateVertical();
@@ -1105,6 +1486,17 @@ const CRTC_Type3 = {
                 if ((this.vcc << 3 | this.vlc_crtc) === this._getAsicSplitLine()) {
                     this.maRow = this.startAddress = (this._getAsicSsaHigh() << 8) | this._getAsicSsaLow();
                 }
+            }
+        }
+
+        // CRTC 3/4 register I/O is delayed by one microsecond: apply the
+        // operations queued by writePort during the previous tick.
+        if (this._crtcIoPending.length !== 0) {
+            const pending = this._crtcIoPending;
+            this._crtcIoPending = [];
+            for (let i = 0; i < pending.length; i += 2) {
+                if (pending[i] === 0) this.select(pending[i + 1]);
+                else this.write(pending[i + 1]);
             }
         }
     },

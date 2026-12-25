@@ -45,6 +45,8 @@ const ASIC_Manager = {
     _writeColorHigh : null,
     /** @type {Function|null} Injected callback — sets the Gate Array interrupt status register. */
     _setGaIntStatus : null,
+    /** @type {Function|null} Injected callback — withdraws a pending raster interrupt. */
+    _clearRasterInt : null,
     /** @type {Function|null} Injected getter — returns whether ASIC RAM paging is active. */
     _getAsicRamEnabled: null,
     /** @type {Function|null} Injected setter — enables or disables ASIC RAM paging. */
@@ -85,6 +87,7 @@ const ASIC_Manager = {
         if (bus.writeColorLow)          this._writeColorLow     = bus.writeColorLow;
         if (bus.writeColorHigh)         this._writeColorHigh    = bus.writeColorHigh;
         if (bus.setGaIntStatus)         this._setGaIntStatus    = bus.setGaIntStatus;
+        if (bus.clearRasterInt)         this._clearRasterInt    = bus.clearRasterInt;
         if (bus.getAsicRamEnabled)      this._getAsicRamEnabled = bus.getAsicRamEnabled;
         if (bus.setAsicRamEnabled)      this._setAsicRamEnabled = bus.setAsicRamEnabled;
         if (bus.readMemory)             this._readMemory        = bus.readMemory;
@@ -346,7 +349,17 @@ const ASIC_Manager = {
 
         if (offset >= 0x2800 && offset <= 0x2807) {
             switch (offset & 7) {
-                case 0: this.asicPri = value; break;
+                case 0: {
+                    const previous = this.asicPri;
+                    this.asicPri = value;
+                    // PRI is a level-sensitive request: programming a different
+                    // nonzero raster line withdraws an outstanding raster request
+                    // (Eerie Forest relies on this while rebuilding its IRQ chain).
+                    if (value !== 0 && value !== previous && this._clearRasterInt) {
+                        this._clearRasterInt();
+                    }
+                    break;
+                }
                 case 1: this.asicSplitLine = value; break;
                 case 2: this.asicSsaHigh = value; break;
                 case 3: this.asicSsaLow = value; break;
@@ -361,6 +374,14 @@ const ASIC_Manager = {
         }
 
         if (offset >= 0x2C00 && offset <= 0x2C0F) {
+            // DCSR (0x6C0F–0x2C0F) is shared by the three channels: it must be
+            // decoded before the channel-id guard, since (0x0F >>> 2) & 3 == 3.
+            if ((offset & 0x0F) === 15) {
+                // Bit 7 is a read-only internal state and is preserved; bits 6-0
+                // come from the write.
+                this._setDmaStatus((this._getDmaStatus() & 0x80) | (value & 0x7F));
+                return;
+            }
             const chId = (offset >>> 2) & 3;
             // 0x2C0C–0x2C0E map to a fourth, non-existent channel: ignore.
             if (chId > 2) return;
@@ -369,11 +390,6 @@ const ASIC_Manager = {
                 case 0: case 4: case 8: ch.pointer = (ch.pointer & 0xFF00) | (value & 0xFE); break;
                 case 1: case 5: case 9: ch.pointer = (value << 8) | (ch.pointer & 0xFF); break;
                 case 2: case 6: case 10: ch.prescalerBase = value; break;
-                case 15:
-                    // Bit 7 is a read-only internal state and is preserved; bits 6-0
-                    // come from the write.
-                    this._setDmaStatus((this._getDmaStatus() & 0x80) | (value & 0x7F));
-                    break;
             }
         }
     },

@@ -48,12 +48,22 @@ const ROM_SLOT_MAP = {
 function getRomListForMachine(machineVal, lang) {
     const p = `${ROM_PATH}${lang}/`;
     switch (machineVal) {
+        // 464 / 464+ have a built-in cassette deck and no disk interface:
+        // loading AMSDOS would switch BASIC to disk mode and break `RUN"`
+        // until the user types `|TAPE` (displayed `ùTAPE` on French ROMs).
         case 'boot_cpc464':
-            return [`${p}464.ROM`, `${p}BASIC1-0.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
-        case 'boot_cpc664':
-            return [`${p}664.ROM`, `${p}BASIC1-1.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
         case 'boot_464plus':
-            return [`${p}464.ROM`, `${p}BASIC1-0.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
+            return [`${p}464.ROM`, `${p}BASIC1-0.ROM`];
+        case 'boot_cpc664':
+            // The 664 (OS v2) and 6128 (OS v3) build different firmware
+            // jumpblocks (TEXT INPUT at &BD5B vs &BD5E), so each needs its
+            // own BASIC 1.1 ROM: the 6128 image on a 664 loops on "Syntax error".
+            return [`${p}664.ROM`, `${p}BASIC664.ROM`, `${ROM_PATH}AMSDOS_0.5.ROM`];
+        // The GX4000 has no BASIC and no built-in system cartridge: with no
+        // game cartridge it boots only the Plus OS ROM and halts on its
+        // sign-on screen, like the real console.
+        case 'boot_gx4000':
+            return [`${ROM_PATH}6128P.ROM`];
         // The 6128+ runs its own OS version (v4) and AMSDOS 0.7; its system
         // cartridge (see getSystemCartPath()) is fetched separately by
         // AppMain.loadInitialRoms(), since a CPR is not a ROM.

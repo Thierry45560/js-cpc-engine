@@ -1,10 +1,10 @@
 /**
  * @file        game.js
- * @description Logique de la page de jeu — Lecture des paramètres d'URL,
- *              chargement des ROMs, insertion du média et gestion de l'UI
- *              (overlay de chargement, boutons header, son, joystick, plein écran).
+ * @description Game page logic — reads URL parameters, loads ROMs, inserts
+ *              the media and manages the UI (loading overlay, header buttons,
+ *              sound, joystick, fullscreen).
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — L'Amstrad dans votre Navigateur
+ * @project     JS-CPC V2 — L'Amstrad dans votre navigateur
  * @depends     jQuery, Emulator_Core, CPU_Z80, Audio_Output, Config_Manager,
  *              DSK_Parser, SNA_Parser, Floppy_Drive_A, CPC_INPUT
  */
@@ -13,16 +13,16 @@
 
 /* ─────────────────────────────────────────────────────────────
    STUB — launch_debugger()
-   Requis par Emulator_Core ; le débogueur est désactivé sur game.html.
+   Required by Emulator_Core; the debugger is disabled on game.html.
    ───────────────────────────────────────────────────────────── */
 function launch_debugger() {
     try {
         if (typeof CPU_Z80 !== 'undefined') CPU_Z80.updateUI();
-    } catch (e) { /* silencieux */ }
+    } catch (e) { /* silent */ }
 }
 
 /* ─────────────────────────────────────────────────────────────
-   RÉPERTOIRES PAR TYPE DE MÉDIA
+   MEDIA DIRECTORIES BY TYPE
    ───────────────────────────────────────────────────────────── */
 var MEDIA_DIRS = {
     disc: '/DSK/',
@@ -31,28 +31,29 @@ var MEDIA_DIRS = {
 };
 
 /* ─────────────────────────────────────────────────────────────
-   INTÉGRATION EXTERNE (play.html)
-   ?game=<URL absolue du média> remplace le couple type/file :
-   le média n'est plus cherché dans /DSK/, /SNA/ ou /CPR/.
+   EXTERNAL EMBEDDING (play.html)
+   ?game=<absolute media URL> replaces the type/file pair:
+   the media is no longer looked up in /DSK/, /SNA/ or /CPR/.
    ───────────────────────────────────────────────────────────── */
 
-/** Types de média déduits de l'extension du fichier distant. */
+/** Media types inferred from the remote file extension. */
 var MEDIA_TYPES_BY_EXT = { dsk: 'disc', sna: 'snap', cpr: 'cart' };
 
-/** Identifiants du sélecteur machine pour chaque valeur de ?cpctype=. */
+/** Machine selector identifiers for each ?cpctype= value. */
 var MACHINE_BY_CPCTYPE = {
     '0': 'boot_cpc464',
     '1': 'boot_cpc664',
     '2': 'boot_cpc6128',
-    '4': 'boot_6128plus'
+    '4': 'boot_6128plus',
+    'gx4000': 'boot_gx4000'
 };
 
 /**
- * Nettoie et complète l'URL fournie en paramètre.
- * Les guillemets de l'exemple (?game="www.site.com/disk.dsk") sont retirés,
- * et un schéma https:// est ajouté quand seul le nom d'hôte est fourni.
- * @param {string} raw - Valeur brute du paramètre `game`.
- * @returns {string} URL utilisable, ou chaîne vide.
+ * Cleans and completes the URL supplied as a parameter.
+ * Quotes from the example (?game="www.site.com/disk.dsk") are removed,
+ * and an https:// scheme is added when only the host name is supplied.
+ * @param {string} raw - Raw value of the `game` parameter.
+ * @returns {string} Usable URL, or an empty string.
  */
 function normalizeMediaUrl(raw) {
     var url = String(raw || '').trim().replace(/^["']+|["']+$/g, '');
@@ -60,14 +61,14 @@ function normalizeMediaUrl(raw) {
     if (url.indexOf('//') === 0) return window.location.protocol + url;
     if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
     if (url.charAt(0) === '/') return window.location.origin + url;
-    // « www.exemple.com/jeu.dsk » : schéma absent, hôte reconnaissable.
+    // "www.example.com/game.dsk": no scheme, recognisable host.
     if (/^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:\/|$)/i.test(url)) return 'https://' + url;
     return url;
 }
 
 /**
- * Déduit le type de média de l'extension de l'URL (query string ignorée).
- * @param {string} url - URL du média.
+ * Infers the media type from the URL extension (query string ignored).
+ * @param {string} url - Media URL.
  * @returns {'disc'|'snap'|'cart'|null}
  */
 function guessMediaType(url) {
@@ -77,22 +78,23 @@ function guessMediaType(url) {
 }
 
 /**
- * Extrait le nom de fichier d'une URL (dernier segment, décodé).
- * Sert à l'affichage et à l'auto-run, qui attend un nom de fichier DSK.
- * @param {string} url - URL du média.
+ * Extracts the file name from a URL (last segment, decoded).
+ * Used for display and auto-run, which expects a DSK file name.
+ * @param {string} url - Media URL.
  * @returns {string}
  */
 function fileNameFromUrl(url) {
     var path = String(url).split('#')[0].split('?')[0];
     var name = path.substring(path.lastIndexOf('/') + 1);
-    try { name = decodeURIComponent(name); } catch (e) { /* nom laissé tel quel */ }
+    try { name = decodeURIComponent(name); } catch (e) { /* name left as is */ }
     return name || 'media';
 }
 
 /**
- * Applique ?cpctype= au sélecteur machine avant le bootstrap des ROMs.
- * 0 = CPC 464, 1 = CPC 664, 2 = CPC 6128, 4 = CPC 6128 Plus.
- * @param {URLSearchParams} params - Paramètres de l'URL.
+ * Applies ?cpctype= to the machine selector before the ROM bootstrap.
+ * 0 = CPC 464, 1 = CPC 664, 2 = CPC 6128, 4 = CPC 6128 Plus,
+ * gx4000 = GX4000 (same ASIC profile as the 6128 Plus).
+ * @param {URLSearchParams} params - URL parameters.
  * @returns {void}
  */
 function applyCpcTypeParam(params) {
@@ -102,17 +104,17 @@ function applyCpcTypeParam(params) {
     if (!machine) return;
     var select = document.getElementById('snapshot');
     if (select) select.value = machine;
-    // Mémorisé pour UI_Manager.bindSnapshotSelector(), qui remet le sélecteur à
-    // « none » au démarrage : sans cela le choix serait perdu avant le boot.
+    // Stored for UI_Manager.bindSnapshotSelector(), which resets the selector
+    // to "none" on startup: otherwise the choice would be lost before boot.
     window._cpcTypeMachine = machine;
     window._cpcType = parseInt(String(raw).trim(), 10);
 }
 
 /* ─────────────────────────────────────────────────────────────
-   LECTURE DES PARAMÈTRES D'URL
-   Nouveau format : ?disc=X | ?snap=X | ?cart=X
-   Encart        : ?game=<URL absolue> [&cpctype=0|1|2|4]
-   Ancien format : ?type=disc&file=X  (rétrocompatibilité)
+   READING URL PARAMETERS
+   New format : ?disc=X | ?snap=X | ?cart=X
+   Embed      : ?game=<absolute URL> [&cpctype=0|1|2|4|gx4000]
+   Old format : ?type=disc&file=X  (backwards compatibility)
    ───────────────────────────────────────────────────────────── */
 (function parseUrlParams() {
     var params = new URLSearchParams(window.location.search);
@@ -145,29 +147,29 @@ function applyCpcTypeParam(params) {
     applyCpcTypeParam(params);
 }());
 
-/* ── Affichage du nom du jeu dans le header ──────────────────── */
+/* ── Display of the game name in the header ──────────────────── */
 if (window.JSCPC_GAME && window.JSCPC_GAME.title) {
     document.getElementById('game-name-display').textContent = window.JSCPC_GAME.title;
-    // On laisse le <title> SEO statique de la page /jeux/*.html intact
+    // The static SEO <title> of the /jeux/*.html page is left intact
 } else if (window._urlFile) {
     document.getElementById('game-name-display').textContent =
         window._urlFile.replace(/\.[^/.]+$/, '').replace(/[_\-]/g, ' ');
-    document.title = 'JS CPC — ' + window._urlFile.replace(/\.[^/.]+$/, '');
+    document.title = 'JS-CPC — ' + window._urlFile.replace(/\.[^/.]+$/, '');
 } else {
     document.getElementById('game-name-display').textContent = jscpcT('Boot CPC');
-    document.title = jscpcT('JS CPC - Démarrage');
+    document.title = jscpcT('JS-CPC - Démarrage');
 }
 
 /* ─────────────────────────────────────────────────────────────
-   ILLUSTRATION DE CHARGEMENT
-   Si /loading/<fichier>.png existe, elle remplace l'état du moteur
-   (chargement, attente du prompt, auto-run). Sinon on garde l'overlay
-   d'origine tel quel.
+   LOADING ARTWORK
+   If /loading/<file>.png exists, it replaces the engine state
+   (loading, waiting for the prompt, auto-run). Otherwise the original
+   overlay is kept as is.
    ───────────────────────────────────────────────────────────── */
 (function setupLoadingArt() {
     var file = window._urlFile;
     var ov   = document.getElementById('loading-overlay');
-    // Un média externe (play.html?game=…) n'a pas d'illustration locale.
+    // An external media (play.html?game=…) has no local artwork.
     if (!file || !ov || window._externalMedia) return;
     if (file.indexOf(',') !== -1) file = file.split(',')[0];
 
@@ -182,13 +184,13 @@ if (window.JSCPC_GAME && window.JSCPC_GAME.title) {
 }());
 
 /* ─────────────────────────────────────────────────────────────
-   HELPERS — Barre de progression & statut
+   HELPERS — Progress bar & status
    ───────────────────────────────────────────────────────────── */
 
 /**
- * Met à jour la barre de progression et son libellé.
- * @param {number} pct   Pourcentage (0-100).
- * @param {string} label Texte affiché (HTML autorisé).
+ * Updates the progress bar and its label.
+ * @param {number} pct   Percentage (0-100).
+ * @param {string} label Displayed text (HTML allowed).
  */
 function setLoadingProgress(pct, label) {
     var bar = document.getElementById('loading-bar');
@@ -198,9 +200,9 @@ function setLoadingProgress(pct, label) {
 }
 
 /**
- * Met à jour la pastille de statut dans le header.
- * @param {string} text  Texte à afficher.
- * @param {string} state Classe CSS : 'loading' | 'running' | 'error'.
+ * Updates the status pill in the header.
+ * @param {string} text  Text to display.
+ * @param {string} state CSS class: 'loading' | 'running' | 'error'.
  */
 function setStatus(text, state) {
     var pill = document.getElementById('status-pill');
@@ -210,7 +212,7 @@ function setStatus(text, state) {
 }
 
 /**
- * Cache l'overlay de chargement et tente de démarrer l'audio.
+ * Hides the loading overlay and tries to start audio.
  */
 function hideLoadingOverlay() {
     var ov = document.getElementById('loading-overlay');
@@ -221,24 +223,24 @@ function hideLoadingOverlay() {
     setTimeout(async function () {
         if (typeof Audio_Output   === 'undefined') return;
         if (typeof Config_Manager !== 'undefined' && !Config_Manager.soundEnabled) return;
-        try { await Audio_Output.Resume(); } catch (e) { /* silencieux */ }
+        try { await Audio_Output.Resume(); } catch (e) { /* silent */ }
     }, 300);
 }
 
 /* ─────────────────────────────────────────────────────────────
-   AUDIO — Init au premier geste utilisateur
+   AUDIO — Init on the first user gesture
    ───────────────────────────────────────────────────────────── */
-// L'init audio est déclenchée par le clic sur #btn-sound (bindGameHeader)
-// ou automatiquement via bindSoundButton() dans Emulator_Setup.js.
-// Pas de one('click') séparé : évite la race condition double-init.
+// Audio init is triggered by the click on #btn-sound (bindGameHeader)
+// or automatically through bindSoundButton() in Emulator_Setup.js.
+// No separate one('click'): avoids the double-init race condition.
 
 /* ─────────────────────────────────────────────────────────────
-   CHARGEMENT D'UN FICHIER MÉDIA VIA XHR
+   LOADING A MEDIA FILE VIA XHR
    ───────────────────────────────────────────────────────────── */
 
 /**
- * Récupère un fichier binaire et rapporte la progression.
- * @param {string}   url       URL du fichier.
+ * Fetches a binary file and reports progress.
+ * @param {string}   url       File URL.
  * @param {Function} onSuccess Callback(Uint8Array).
  * @param {Function} onError   Callback(errorMessage).
  */
@@ -272,15 +274,15 @@ function fetchMedia(url, onSuccess, onError) {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   INSERTION DU MÉDIA DANS L'ÉMULATEUR
-   Appelée après hardReset() + délai d'init.
+   INSERTING THE MEDIA INTO THE EMULATOR
+   Called after hardReset() + init delay.
    ───────────────────────────────────────────────────────────── */
 
 /**
- * Insère le média (DSK, SNA ou CPR) dans l'émulateur.
+ * Inserts the media (DSK, SNA or CPR) into the emulator.
  * @param {string}    type     'disc' | 'snap' | 'cart'.
- * @param {Uint8Array} data    Contenu binaire du fichier.
- * @param {string}    filename Nom du fichier (sans chemin).
+ * @param {Uint8Array} data    Binary content of the file.
+ * @param {string}    filename File name (without path).
  */
 function insertMedia(type, data, filename) {
     setLoadingProgress(95, jscpcT('Insertion du média...'));
@@ -292,29 +294,47 @@ function insertMedia(type, data, filename) {
             Snapshot_Manager.loadSnapshot(data);
 
         } else if (type === 'cart') {
-            /* ── Cartouche .CPR (CPC+) ──────────────────────────── */
+            /* ── .CPR cartridge (CPC+) ──────────────────────────── */
             var cprPath = 'AUTOLOAD/' + filename;
             window.files          = window.files || {};
             window.files[cprPath] = data;
             window.currentCprPath = cprPath;
 
-            // Une cartouche exige une machine CPC+ : on sélectionne le modèle
-            // juste avant le reset. Le bootstrap de la page remet le sélecteur
-            // à « none » après coup, donc on ne peut pas se contenter du
-            // choix fait plus haut dans document.ready.
+            // A cartridge requires a CPC+ machine: the model is selected
+            // just before the reset. The page bootstrap resets the selector
+            // to "none" afterwards, so the choice made earlier in
+            // document.ready cannot be relied upon.
             var machineSelect = document.getElementById('snapshot');
-            if (machineSelect) machineSelect.value = 'boot_6128plus';
+            var keepGx4000 = (window._cpcTypeMachine === 'boot_gx4000')
+                || (machineSelect && machineSelect.value === 'boot_gx4000');
+            if (machineSelect) {
+                if (keepGx4000) {
+                    var hasGxOption = Array.prototype.some.call(
+                        machineSelect.options,
+                        function (opt) { return opt.value === 'boot_gx4000'; }
+                    );
+                    if (!hasGxOption) {
+                        var gxOption = document.createElement('option');
+                        gxOption.value = 'boot_gx4000';
+                        gxOption.textContent = 'GX4000';
+                        machineSelect.appendChild(gxOption);
+                    }
+                    machineSelect.value = 'boot_gx4000';
+                } else {
+                    machineSelect.value = 'boot_6128plus';
+                }
+            }
 
             if (typeof Emulator_Core !== 'undefined') Emulator_Core.hardReset();
 
         } else {
-            /* ── Disquette .DSK ─────────────────────────────────── */
+            /* ── .DSK disk ──────────────────────────────────────── */
             if (typeof Floppy_Drive_A === 'undefined') throw new Error(jscpcT('Floppy_Drive_A non disponible'));
             if (typeof DSK_Parser     === 'undefined') throw new Error(jscpcT('DSK_Parser non disponible'));
 
             Floppy_Drive_A.diskImage = DSK_Parser.parseFile(data);
 
-            // Synchronise l'UI fantôme
+            // Synchronises the ghost UI
             $('#drivea-filename').text(filename);
             $('#drivea-eject').removeClass('disabled-button').addClass('button');
 
@@ -346,12 +366,14 @@ function insertMedia(type, data, filename) {
             setLoadingProgress(90, jscpcT('Attente du prompt BASIC...'));
             setTimeout(function () {
                 setLoadingProgress(98, jscpcT('Auto-Run...'));
-                // Les caractères sont injectés par AutoType, exposé sur
-                // CPC_INPUT (et non comme global `AutoType`).
+                // Characters are injected by AutoType, exposed on
+                // CPC_INPUT (not as a global `AutoType`).
                 if (autoRunTarget &&
                     typeof CPC_INPUT !== 'undefined' && CPC_INPUT.keyboard) {
                     CPC_INPUT.keyboard.autotype('RUN"' + autoRunTarget + '\r');
-                } else if (!autoRunTarget) {
+                } else if (!autoRunTarget && $('#autorun-option').is(':checked')) {
+                    // Only when the user requested auto-run: a disabled
+                    // auto-run is not a failure.
                     console.warn('[game.js] AutoRun : automatique impossible, tapez RUN"FICHIER manuellement');
                 }
                 setTimeout(function () {
@@ -360,10 +382,10 @@ function insertMedia(type, data, filename) {
                 }, 600);
             }, 2000);
 
-            return; // L'overlay est géré dans le setTimeout ci-dessus
+            return; // The overlay is handled in the setTimeout above
         }
 
-        // Snap / Cart / Boot : overlay fermé rapidement
+        // Snap / Cart / Boot: overlay closed quickly
         setLoadingProgress(100, jscpcT('Démarrage...'));
         setTimeout(function () {
             hideLoadingOverlay();
@@ -372,7 +394,7 @@ function insertMedia(type, data, filename) {
 
     } catch (err) {
         console.error('[game.js] insertMedia error:', err);
-        // Une erreur doit rester visible : on réaffiche l'état du moteur.
+        // An error must stay visible: the engine state is shown again.
         var ovErr = document.getElementById('loading-overlay');
         if (ovErr) ovErr.classList.remove('has-art');
         setLoadingProgress(100, '⚠ ' + err.message);
@@ -382,15 +404,15 @@ function insertMedia(type, data, filename) {
 }
 
 /* ─────────────────────────────────────────────────────────────
-   SÉQUENCE PRINCIPALE — document.ready
+   MAIN SEQUENCE — document.ready
    ───────────────────────────────────────────────────────────── */
 $(document).ready(function () {
 
-    /* ── 1. Initialisation des globaux ───────────────────────── */
+    /* ── 1. Initialising globals ─────────────────────────────── */
     if (typeof window.files === 'undefined') window.files = {};
 
-    /* ── 2. Neutralisation des boutons fantômes ─────────────── */
-    // Détachement des handlers génériques — le reset est rebindé via UI_Manager
+    /* ── 2. Neutralising ghost buttons ───────────────────────── */
+    // Detaching generic handlers — reset is rebound through UI_Manager
     $('#button-reset').off('click').on('click', function () {
         if (typeof Emulator_Core !== 'undefined') Emulator_Core.hardReset();
     });
@@ -402,45 +424,45 @@ $(document).ready(function () {
     $('#option-panel-overlay').off('click');
     $('#settings-close').off('click');
 
-    // Volume slider fantôme
+    // Ghost volume slider
     if (typeof Config_Manager !== 'undefined' && typeof Config_Manager.initVolumeSlider === 'function') {
         Config_Manager.initVolumeSlider();
     }
 
-    // Drives fantômes
+    // Ghost drives
     if (typeof attachDriveEvents === 'function') {
-        try { attachDriveEvents(Floppy_Drive_B); } catch (e) { /* optionnel */ }
-        try { attachDriveEvents(Tape_Recorder);  } catch (e) { /* optionnel */ }
+        try { attachDriveEvents(Floppy_Drive_B); } catch (e) { /* optional */ }
+        try { attachDriveEvents(Tape_Recorder);  } catch (e) { /* optional */ }
     }
 
-    /* ── 3. Boutons du header RÉEL ───────────────────────────── */
-    // Bindings déplacés dans UI_DOM.js → UI_Manager.bindGameHeader()
+    /* ── 3. REAL header buttons ───────────────────────────────── */
+    // Bindings moved to UI_DOM.js → UI_Manager.bindGameHeader()
     UI_Manager.bindGameHeader();
 
-    /* ── Volume slider #volume-slider-ui (spécifique à game.html) ──────────
-       Config_Manager.initVolumeSlider() cible #sound-volume (cpc-blank.html)
-       et ne trouve rien ici → on bind manuellement avec resume du contexte.
+    /* ── Volume slider #volume-slider-ui (specific to game.html) ───────────
+       Config_Manager.initVolumeSlider() targets #sound-volume (emulateur-amstrad-cpc.html)
+       and finds nothing here → bind manually with context resume.
        ───────────────────────────────────────────────────────────────────── */
     (function bindGameVolumeSlider() {
         var slider = document.getElementById('volume-slider-ui');
         if (!slider) return;
 
         slider.addEventListener('input', function () {
-            var rawVol = parseFloat(this.value); // valeur brute 0–100
+            var rawVol = parseFloat(this.value); // raw value 0–100
 
-            // 1. Réveiller le contexte audio si suspendu (premier geste utilisateur)
+            // 1. Wake the audio context if suspended (first user gesture)
             if (typeof Audio_Output !== 'undefined') {
                 if (typeof Audio_Output.Resume === 'function') {
                     Audio_Output.Resume().catch(function () {});
                 }
             }
 
-            // 2. Synchroniser Config_Manager (applique la courbe log et met à jour Audio_Output.k)
+            // 2. Sync Config_Manager (applies the log curve and updates Audio_Output.k)
             if (typeof Config_Manager !== 'undefined') {
                 if (typeof Config_Manager.setVolume === 'function') {
-                    Config_Manager.setVolume(rawVol); // setVolume attend 0–100
+                    Config_Manager.setVolume(rawVol); // setVolume expects 0–100
                 } else {
-                    // Fallback : appliquer la courbe manuellement
+                    // Fallback: apply the curve manually
                     var normalized = Math.pow(rawVol / 100, 2);
                     Config_Manager.volume = normalized;
                     if (typeof Audio_Output !== 'undefined') Audio_Output.k = normalized;
@@ -449,7 +471,7 @@ $(document).ready(function () {
         });
     }());
 
-    // Synchronisation de la pastille de statut (mis à jour par Video_System.js)
+    // Status pill synchronisation (updated by Video_System.js)
     var _lastStatus = '';
     setInterval(function () {
         var s = $('#status').text();
@@ -463,20 +485,20 @@ $(document).ready(function () {
         }
     }, 300);
 
-    /* ── 4. Attente du boot (bootstrap partagé) ────────────────
-       Les ROMs sont chargées par AppMain.loadInitialRoms() dans
-       Emulator_Setup.js. La page ne doit PAS recharger les ROMs ni
-       relancer hardReset() en parallèle : ce second reset tombe parfois
-       après l'insertion du média, appelle keyboard.init() (qui vide la
-       file AutoType) et relance le BASIC — l'AutoRun « RUN"FICHIER »
-       n'est alors jamais tapé. On attend donc que le bootstrap ait fini.
+    /* ── 4. Waiting for boot (shared bootstrap) ─────────────────
+       ROMs are loaded by AppMain.loadInitialRoms() in
+       Emulator_Setup.js. The page must NOT reload the ROMs or call
+       hardReset() again in parallel: that second reset sometimes
+       happens after media insertion, calls keyboard.init() (which empties
+       the AutoType queue) and restarts BASIC — the "RUN"FILE" AutoRun
+       is then never typed. Wait for the bootstrap to finish.
        ───────────────────────────────────────────────────────── */
     setLoadingProgress(20, jscpcT('Chargement des ROMs...'));
     setStatus(jscpcT('Chargement...'), 'loading');
 
     /**
-     * Appelle cb() dès que le bootstrap partagé a démarré le Z80
-     * (ROMs chargées + hardReset + resume terminés).
+     * Calls cb() once the shared bootstrap has started the Z80
+     * (ROMs loaded + hardReset + resume finished).
      * @param {Function} cb Callback.
      */
     function whenEmulatorRunning(cb) {
@@ -493,8 +515,13 @@ $(document).ready(function () {
         }, 100);
     }
 
-    whenEmulatorRunning(function () {
-        /* ── 5. Chargement & insertion du média ─────────────────── */
+    /**
+     * Fetches the requested media, inserts it and starts its Auto-Run.
+     * Shared by the initial boot and by the reset button (play.html).
+     * @returns {void}
+     */
+    function loadMediaAndAutoplay() {
+        /* ── 5. Loading & inserting the media ───────────────────── */
         if (window._fullPath) {
             setLoadingProgress(60, jscpcF('Chargement : <span>{file}</span>', { file: window._urlFile }));
             fetchMedia(
@@ -515,12 +542,24 @@ $(document).ready(function () {
                 }
             );
         } else {
-            // Pas de fichier → boot BASIC standard
+            // No file → standard BASIC boot
             setTimeout(function () {
                 hideLoadingOverlay();
                 setStatus(jscpcT('Prêt'), 'running');
             }, 1200);
         }
-    });
+    }
 
-}); // fin document.ready
+    /**
+     * Replays the media loading and Auto-Run sequence after a hard reset.
+     * Exposed for the play.html reset button; the caller resets the CPC first.
+     * @returns {void}
+     */
+    window.JSCPC_restartMediaAutoplay = function () {
+        if (!window._fullPath) return;
+        whenEmulatorRunning(loadMediaAndAutoplay);
+    };
+
+    whenEmulatorRunning(loadMediaAndAutoplay);
+
+}); // end document.ready

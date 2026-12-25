@@ -4,7 +4,7 @@
  *              turbo mode, fullscreen, settings modal, virtual printer and
  *              toolbar button bindings.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — Amstrad in your browser
+ * @project     JS-CPC V2 — Amstrad in your browser
  * @depends     Emulator_Core, CPU_Z80, Audio_Output, Config_Manager,
  *              Tools_Formatters (toHex16), VirtualPrinter
  */
@@ -39,6 +39,26 @@ if (typeof CPU_Z80 !== 'undefined') {
             (f & 0x04 ? 'P' : '-') +
             (f & 0x02 ? 'N' : '-') +
             (f & 0x01 ? 'C' : '-');
+
+        // Alternative register set, interrupt state and refresh vectors.
+        // The panel may be absent on pages that only embed the core.
+        var ecrire = function (id, valeur) {
+            var noeud = document.getElementById(id);
+            if (noeud) noeud.textContent = valeur;
+        };
+        ecrire('regAF2', toHex16(this.alt16[3]));
+        ecrire('regBC2', toHex16(this.alt16[0]));
+        ecrire('regDE2', toHex16(this.alt16[1]));
+        ecrire('regHL2', toHex16(this.alt16[2]));
+        ecrire('regI',   toHex8(this.regI));
+        ecrire('regR',   toHex8(this.regR));
+        ecrire('regIM',  this.regIM);
+        ecrire('regIFF', this.iff1 + '/' + this.iff2);
+
+        if (typeof Debugger_Panels !== 'undefined' && typeof Debugger_Panels.maj === 'function') {
+            Debugger_Panels.maj();
+        }
+
         // Redraw the "Code at @PC" panel
         CodeAtPC.maj(this.regPC);
     };
@@ -87,7 +107,11 @@ var CodeAtPC = (function () {
      * @returns {string} HTML fragment.
      */
     function ligneHtml(adresse, ligne, classe) {
-        return '<div class="disasm-ligne ' + classe + '">' +
+        var point = (typeof Debugger_Panels !== 'undefined' &&
+                     typeof Debugger_Panels.hasBreakpoint === 'function' &&
+                     Debugger_Panels.hasBreakpoint(adresse));
+        return '<div class="disasm-ligne ' + classe + (point ? ' has-breakpoint' : '') + '" ' +
+                'data-adresse="' + adresse + '">' +
                 '<span class="disasm-adresse">' + toHex16(adresse) + '</span>' +
                 '<span class="disasm-octets">' + (ligne.octets || '') + '</span>' +
                 '<span class="disasm-texte">' + ligne.texte + '</span>' +
@@ -103,6 +127,9 @@ var CodeAtPC = (function () {
      */
     function signature(pc) {
         var cle = pc + ':';
+        if (typeof Debugger_Panels !== 'undefined' && Debugger_Panels.breakpointKey) {
+            cle += Debugger_Panels.breakpointKey() + ':';
+        }
         for (var i = 0; i < CPU_Z80.historiqueRemplis; i++) {
             cle += CPU_Z80.adresseExecutee(i) + ',';
         }
@@ -171,7 +198,10 @@ var CodeAtPC = (function () {
         };
     }
 
-    return { maj: maj, armer: armer };
+    /** Forces a redraw on the next call (breakpoint toggled, for instance). */
+    function invalider() { fenetreCle = null; }
+
+    return { maj: maj, armer: armer, invalider: invalider };
 })();
 
 CodeAtPC.armer();
@@ -195,10 +225,64 @@ setInterval(function () {
 }, 500);
 
 /* -------------------------------------------------------------
-   MONKEY-PATCH updateFps
-   Emulator_Core.updateFps() writes "Running @ X fps" into #status.
-   The numeric value is moved to #fps-counter, away from the status text.
+   MONKEY-PATCH updateFps / pause / resume
+   Emulator_Core writes English status strings ("Running @ X fps",
+   "Paused"). The console page shows them next to French/Spanish labels,
+   so they are rewritten in the page language and the FPS value is moved
+   to #fps-counter, away from the status text.
    ------------------------------------------------------------- */
+var Console_Texts = (function () {
+    var lang = (document.documentElement.lang || 'fr').slice(0, 2);
+    var fr = { run: 'Lancer',   pause: 'Pause',  running: 'En cours',   paused: 'Pause' };
+    var en = { run: 'Run',      pause: 'Pause',  running: 'Running',    paused: 'Paused' };
+    var es = { run: 'Ejecutar', pause: 'Pausa',  running: 'En marcha',  paused: 'Pausa' };
+    return lang === 'en' ? en : (lang === 'es' ? es : fr);
+}());
+
+/**
+ * Updates the Run/Pause button label in the page language.
+ * @param {boolean} enPause `true` when the emulator is stopped.
+ * @returns {void}
+ */
+function setRunLabel(enPause) {
+    var bouton = document.querySelector('#button-run');
+    if (!bouton) return;
+    bouton.innerHTML = '<i class="fas fa-' + (enPause ? 'play' : 'pause') + '"></i> ' +
+                       (enPause ? Console_Texts.run : Console_Texts.pause);
+}
+
+/**
+ * Writes the status line, whether statusElement is already wired or not.
+ * @param {string} text
+ * @returns {void}
+ */
+function setStatusText(text) {
+    if (typeof window.statusElement !== 'undefined' && window.statusElement) {
+        window.statusElement.innerHTML = text;
+        return;
+    }
+    var el = document.getElementById('status');
+    if (el) el.textContent = text;
+}
+
+var _origResume = Emulator_Core.resumeEmulator.bind(Emulator_Core);
+Emulator_Core.resumeEmulator = function () {
+    var result = _origResume();
+    setRunLabel(false);
+    setStatusText(Config_Manager.turboSpeed !== 100
+        ? '⚡ TURBO ' + Config_Manager.turboSpeedLabel()
+        : Console_Texts.running);
+    return result;
+};
+
+var _origPause = Emulator_Core.pauseEmulator.bind(Emulator_Core);
+Emulator_Core.pauseEmulator = function () {
+    var result = _origPause();
+    setRunLabel(true);
+    setStatusText(Console_Texts.paused);
+    return result;
+};
+
 var _origUpdateFps = Emulator_Core.updateFps.bind(Emulator_Core);
 Emulator_Core.updateFps = function () {
     _origUpdateFps();
@@ -207,7 +291,9 @@ Emulator_Core.updateFps = function () {
         : null;
     if (m) {
         document.getElementById('fps-counter').textContent = m[1];
-        window.statusElement.innerHTML = 'Running';
+        setStatusText(Config_Manager.turboSpeed !== 100
+            ? '⚡ TURBO ' + Config_Manager.turboSpeedLabel()
+            : Console_Texts.running);
     }
 };
 
@@ -216,6 +302,54 @@ Emulator_Core.updateFps = function () {
    ------------------------------------------------------------- */
 // NOTE: bindSoundButton() (wired by Emulator_Setup.js) already handles the
 // audio init on click; no extra handler is bound here.
+
+/* -------------------------------------------------------------
+   Intro banner — dismissal remembered across visits
+   Stored in localStorage (no cookie). The check runs as soon as this
+   deferred script executes, i.e. after DOM parsing and before first
+   paint, so a dismissed banner does not flash back on reload.
+   ------------------------------------------------------------- */
+(function () {
+    var STORAGE_KEY = 'jscpc.consoleIntroClosed';
+    var intro = document.getElementById('console-intro');
+    if (!intro) return;
+    var boutonFermer  = document.getElementById('console-intro-close');
+    var boutonAfficher = document.getElementById('console-intro-show');
+
+    var stockage = null;
+    try { stockage = window.localStorage; } catch (e) { /* storage unavailable */ }
+
+    var lire = function () {
+        try { return !!stockage && stockage.getItem(STORAGE_KEY) === '1'; }
+        catch (e) { return false; }
+    };
+    var ecrire = function (ferme) {
+        try {
+            if (!stockage) return;
+            if (ferme) stockage.setItem(STORAGE_KEY, '1');
+            else       stockage.removeItem(STORAGE_KEY);
+        } catch (e) { /* session-only */ }
+    };
+    var afficherIntro = function (visible) {
+        intro.hidden = !visible;
+        if (boutonAfficher) boutonAfficher.hidden = visible;
+    };
+
+    afficherIntro(!lire());
+
+    if (boutonFermer) {
+        boutonFermer.addEventListener('click', function () {
+            afficherIntro(false);
+            ecrire(true);
+        });
+    }
+    if (boutonAfficher) {
+        boutonAfficher.addEventListener('click', function () {
+            afficherIntro(true);
+            ecrire(false);
+        });
+    }
+}());
 
 /* -------------------------------------------------------------
    cpc-blank specific bindings — wired HERE because they are absent
@@ -240,6 +374,28 @@ Emulator_Core.updateFps = function () {
         // Shows the waiting message, so the empty area reads as a wired
         // parallel port.
         if (typeof VirtualPrinter !== 'undefined') VirtualPrinter.init();
+
+        // -- Auto-Run toggle (drive A) --------------------------------
+        // The toolbar button mirrors #autorun-option (settings panel) and
+        // persists the choice, so a disabled Auto-Run survives a reload.
+        var autorunBtn = document.getElementById('button-autorun');
+        var autorunBox = document.getElementById('autorun-option');
+        if (autorunBtn && autorunBox) {
+            var syncAutorun = function () {
+                autorunBtn.classList.toggle('active', autorunBox.checked);
+                autorunBtn.setAttribute('aria-pressed', autorunBox.checked ? 'true' : 'false');
+            };
+            syncAutorun();
+            autorunBtn.addEventListener('click', function () {
+                autorunBox.checked = !autorunBox.checked;
+                syncAutorun();
+                if (typeof Config_Manager !== 'undefined' &&
+                    typeof Config_Manager.saveConfiguration === 'function') {
+                    Config_Manager.saveConfiguration();
+                }
+            });
+            autorunBox.addEventListener('change', syncAutorun);
+        }
 
         // -- Video filter --------------------------------------------
         // Filters run in the WebGPU shader: Emulator_Setup.js enables the
@@ -268,7 +424,11 @@ Emulator_Core.updateFps = function () {
 
     // Replacement for `$(document).ready(fn)`.
     // `demarrer` is declared inside the IIFE, so the guard is placed here too.
-    if (document.readyState === 'loading') {
+    // The scripts are loaded with `defer`: at this point readyState is
+    // "interactive", but DOMContentLoaded has not fired yet.
+    // We therefore wait for the event so the other deferred scripts
+    // (cpc-blank.js, which extends CPU_Z80.updateUI) run before seal().
+    if (document.readyState === 'loading' || document.readyState === 'interactive') {
         document.addEventListener('DOMContentLoaded', demarrer, { once: true });
     } else {
         demarrer();

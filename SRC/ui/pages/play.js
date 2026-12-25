@@ -1,11 +1,11 @@
 /**
  * @file        play.js
- * @description Écran seul du CPC, destiné à être intégré dans un autre site
- *              (iframe ou fenêtre). Lit ?width= et ?crop=1 (recadrage sur la
- *              zone active, sans overscan), applique le ratio CPC et indique
- *              à l'utilisateur que le clavier suit le clic.
+ * @description Standalone CPC screen, meant to be embedded in another site
+ *              (iframe or window). Reads ?width= and ?crop=1 (crop to the
+ *              active area, no overscan), applies the CPC ratio and tells
+ *              the user that the keyboard follows the click.
  * @author      Thierry MAIGNAN
- * @project     JS CPC V2 — L'Amstrad dans votre Navigateur
+ * @project     JS-CPC V2 — L'Amstrad dans votre navigateur
  * @depends     game.js (lecture de ?game= et ?cpctype=), Emulator_Setup.js
  */
 
@@ -13,8 +13,8 @@
 
 (function () {
 
-    /* Ratio d'affichage du CPC : le buffer 783 × 272 est affiché en 783 × 544
-       (pixels doublés verticalement), soit 544 / 783 ≈ 0,695. */
+    /* CPC display ratio: the 783 × 272 buffer is displayed as 783 × 544
+       (vertically doubled pixels), i.e. 544 / 783 ≈ 0.695. */
     var RATIO = 544 / 783;
 
     var DEFAULT_WIDTH = 640;
@@ -26,11 +26,11 @@
     var hint   = document.getElementById('play-hint');
     var viewport = document.getElementById('screen-viewport');
 
-    // ?crop=1 : affiche uniquement la zone active du CPC (pas d'overscan).
+    // ?crop=1: displays only the active area of the CPC (no overscan).
     var CROP = params.get('crop') === '1';
 
-    // ?lang=en|es : indication traduite quand le lecteur est intégré depuis une
-    // page anglaise ou espagnole (sans paramètre, la page reste en français).
+    // ?lang=en|es: translated hint when the player is embedded from an
+    // English or Spanish page (without the parameter, the page stays in French).
     var HINTS = {
         fr: 'Cliquez pour jouer',
         en: 'Click to play',
@@ -47,15 +47,15 @@
     width = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(width)));
 
     /**
-     * Applique la largeur demandée, en réduisant l'échelle si la fenêtre
-     * (ou l'iframe) est plus petite. La hauteur suit le ratio CPC.
+     * Applies the requested width, scaling down if the window
+     * (or iframe) is smaller. The height follows the CPC ratio.
      * @returns {void}
      */
     var lastLayoutKey = '';
 
     /**
-     * Previent le calque WebGPU (s'il est actif) que la boîte du canevas a
-     * changé : son syncSize() est branché sur l'événement resize.
+     * Notifies the WebGPU layer (if active) that the canvas box has
+     * changed: its syncSize() is hooked to the resize event.
      * @returns {void}
      */
     function notifyGpu() {
@@ -68,16 +68,29 @@
         window.dispatchEvent(new Event('resize'));
     }
 
-    /** Le plein écran doit remplir l'écran, pas rester une vignette à la
-        largeur demandée par ?width. Couvre aussi le plein écran de secours
-        (classe is-pseudo-fullscreen, iframe sans allow="fullscreen"). */
+    /** Fullscreen must fill the screen, not stay a thumbnail at the
+        width requested by ?width. Also covers fallback fullscreen
+        (is-pseudo-fullscreen class, iframe without allow="fullscreen"). */
     function fullscreenBox() {
         return document.fullscreenElement || document.webkitFullscreenElement ||
                document.querySelector('.play-emulator.is-pseudo-fullscreen');
     }
 
+    /**
+     * Does the window fill the whole screen without using the Fullscreen API?
+     * This is the case for F11, system fullscreen, a PWA or a kiosk:
+     * `document.fullscreenElement` is then empty. 2 px tolerance to
+     * ignore browser / system bars.
+     * @returns {boolean}
+     */
+    function fillsScreen() {
+        if (typeof screen === 'undefined' || !screen.width || !screen.height) return false;
+        return window.innerWidth >= screen.width - 2 &&
+               window.innerHeight >= screen.height - 2;
+    }
+
     function isFullscreen() {
-        return !!fullscreenBox();
+        return !!fullscreenBox() || fillsScreen();
     }
 
     function layout() {
@@ -85,8 +98,8 @@
         var full       = isFullscreen();
         var availW     = window.innerWidth  || width;
         var availH     = window.innerHeight || Math.round(width * RATIO);
-        // À l'entrée en plein écran, la taille de la fenêtre peut encore être
-        // l'ancienne : la boîte plein écran, elle, est déjà à la bonne taille.
+        // When entering fullscreen, the window size may still be the old
+        // one: the fullscreen box is already at the right size.
         if (full) {
             var box = fullscreenBox();
             if (box && box.clientWidth && box.clientHeight) {
@@ -94,29 +107,31 @@
                 availH = box.clientHeight;
             }
         }
+        
+
         var rect       = (CROP && typeof Video_Hardware !== 'undefined')
                          ? Video_Hardware.activeRect : null;
 
-        // Recadrage sur l'image active : la fenêtre prend la taille de la zone
-        // affichée et le canevas est décalé pour masquer l'overscan.
+        // Crop to the active picture: the window takes the displayed area's
+        // size and the canvas is shifted to hide the overscan.
         if (rect && rect.w > 0 && rect.h > 0) {
             var fullW = Video_Hardware.width - 15;
             var fullH = Video_Hardware.height;
-            // Chaque ligne du CPC est affichée sur deux pixels de haut (272 → 544).
+            // Each CPC line is displayed as two pixels high (272 → 544).
             var activeH  = rect.h * 2;
-            // La boîte garde le ratio annoncé au générateur (640:400). Quand la
-            // ligne de caractères vide a été retirée, l'image remplit la boîte
-            // (moins de 5 % d'étirement) au lieu de laisser une bande de bordure.
+            // The box keeps the ratio advertised to the generator (640:400).
+            // When the blank character row has been removed, the image fills
+            // the box (less than 5% stretching) instead of leaving a border strip.
             var nominalH = rect.w * (400 / 640);
             var boxH     = (activeH > nominalH || nominalH - activeH > 16)
                            ? activeH : nominalH;
-            // Hors plein écran : la largeur demandée reste la limite.
+            // Outside fullscreen: the requested width remains the limit.
             var scale = Math.min(full ? Infinity : width / rect.w,
                                  availW / rect.w, availH / boxH);
 
             if (isFinite(scale) && scale > 0) {
-                // Positionnement en ligne : le recadrage doit fonctionner même
-                // avec une feuille de styles en cache (ancienne version).
+                // Inline positioning: the crop must work even
+                // with a cached stylesheet (older version).
                 if (viewport) {
                     viewport.classList.add('is-cropped');
                     viewport.style.position = 'relative';
@@ -126,9 +141,9 @@
                     viewport.style.width    = (rect.w * scale) + 'px';
                     viewport.style.height   = (boxH * scale) + 'px';
                 }
-                // Le canevas est exprimé en pourcentage de la fenêtre de
-                // recadrage : les décalages restent proportionnels quelle que
-                // soit la résolution (pas de valeurs en pixels négatifs).
+                // The canvas is expressed as a percentage of the crop window:
+                // offsets stay proportional whatever the resolution
+                // (no negative pixel values).
                 canvas.style.position = 'absolute';
                 canvas.style.width  = (fullW / rect.w * 100).toFixed(3) + '%';
                 canvas.style.height = (fullH / rect.h * 100).toFixed(3) + '%';
@@ -153,7 +168,7 @@
         canvas.style.top    = '';
 
         var baseHeight = Math.round(width * RATIO);
-        // Hors plein écran : jamais plus grand que ?width (défaut 640).
+        // Outside fullscreen: never larger than ?width (default 640).
         var scale      = Math.min(full ? Infinity : 1, availW / width, availH / baseHeight);
 
         canvas.style.width  = Math.max(1, Math.round(width * scale)) + 'px';
@@ -164,8 +179,8 @@
     layout();
     window.addEventListener('resize', layout);
     window.addEventListener('orientationchange', layout);
-    // Entrée / sortie du plein écran : recalcul immédiat, puis après la
-    // republication de la taille par le navigateur (délai variable).
+    // Entering / leaving fullscreen: immediate recomputation, then after the
+    // browser republishes the size (variable delay).
     var fsChanges = 0;
     function relayoutFullscreen() {
         layout();
@@ -176,18 +191,18 @@
     ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (ev) {
         document.addEventListener(ev, function () { fsChanges++; relayoutFullscreen(); });
     });
-    // La zone active est publiée par l'émulateur après le démarrage : on la
-    // suit sans repeindre à chaque frame (le recadrage est stable par jeu).
+    // The active area is published by the emulator after startup: it is
+    // followed without repainting every frame (the crop is stable per game).
     if (CROP) setInterval(layout, 500);
 
     /**
-     * Donne le focus clavier au document (indispensable dans une iframe)
-     * et efface l'indication affichée par-dessus l'écran.
+     * Gives keyboard focus to the document (essential in an iframe)
+     * and clears the hint displayed over the screen.
      * @returns {void}
      */
     function focusPlayer() {
         if (hint) hint.classList.add('is-hidden');
-        try { window.focus(); } catch (e) { /* silencieux */ }
+        try { window.focus(); } catch (e) { /* silent */ }
     }
 
     ['pointerdown', 'touchstart', 'keydown'].forEach(function (type) {
@@ -197,10 +212,10 @@
     if (canvas) canvas.addEventListener('click', focusPlayer);
 
     /* ─────────────────────────────────────────────────────────────
-       BANDEAU DE CONTRÔLES — ?ui=0 pour l'écran nu
-       Texte seul, en haut de l'écran : disquette, reset protégé, son,
-       plein écran. Le bandeau apparaît au mouvement de la souris, au focus
-       clavier et au tap, puis s'efface.
+       CONTROL BAR — ?ui=0 for a bare screen
+       Text only, at the top of the screen: disk, protected reset, sound,
+       fullscreen. The bar appears on mouse movement, keyboard focus and
+       tap, then fades out.
        ───────────────────────────────────────────────────────────── */
 
     var SHOW_UI = params.get('ui') !== '0';
@@ -209,8 +224,8 @@
 
     if (!bar) return;
 
-    /* Géométrie imposée par le script : le bandeau reste superposé en haut de
-       la fenêtre, même si la page ou la feuille de styles vient du cache. */
+    /* Geometry imposed by the script: the bar stays overlaid at the top of
+       the window, even if the page or stylesheet comes from cache. */
     bar.style.position = 'fixed';
     bar.style.top = '0';
     bar.style.left = '0';
@@ -287,9 +302,9 @@
     var stageEl     = document.getElementById('emulator-area');
 
     /**
-     * Écrit le libellé d'une commande : version complète et version courte
-     * (affichée sous 520 px par la feuille de style). Tolère un balisage
-     * plus ancien (page en cache) : aucun accès direct sur un élément absent.
+     * Writes a command label: full version and short version
+     * (displayed below 520 px by the stylesheet). Tolerates older
+     * markup (cached page): no direct access on a missing element.
      * @param {HTMLElement} btn
      * @param {string} full
      * @param {string} [short]
@@ -302,7 +317,7 @@
         if (brief) brief.textContent = short || full;
     }
 
-    /** Applique les libellés et les titres dans la langue de la page. */
+    /** Applies labels and titles in the page language. */
     function applyTexts() {
         if (diskBtn)  { diskBtn.setAttribute('title', S.diskTitle); setLabel(diskBtn, S.disk, S.diskShort); }
         if (resetBtn) { resetBtn.setAttribute('title', S.resetTitle); setLabel(resetBtn, S.reset, S.resetShort); }
@@ -311,7 +326,7 @@
     }
     applyTexts();
 
-    /* ── Message court au-dessus de la barre ─────────────────── */
+    /* ── Short message above the bar ─────────────────────────── */
     var toastTimer = null;
     function toast(message) {
         if (!toastEl) return;
@@ -321,20 +336,20 @@
         toastTimer = setTimeout(function () { toastEl.classList.remove('is-visible'); }, 2400);
     }
 
-    /* ── Apparition / effacement du bandeau ─────────────────────
-       Discret : seule la bande supérieure de l'écran (HOT_ZONE px) le
-       révèle ; le reste de la surface reste intact. */
+    /* ── Showing / hiding the bar ────────────────────────────────
+       Discreet: only the top strip of the screen (HOT_ZONE px) reveals
+       it; the rest of the surface stays intact. */
     var HOT_ZONE = 44;
     var hideTimer = null;
 
-    /** @param {number} y position verticale du pointeur, en pixels */
+    /** @param {number} y vertical pointer position, in pixels */
     function inHotZone(y) { return y >= 0 && y <= HOT_ZONE; }
 
     function showBar() {
         bar.classList.add('is-visible');
         clearTimeout(hideTimer);
         hideTimer = setTimeout(function () {
-            // Ne pas escamoter le bandeau sous le curseur ou le focus clavier.
+            // Do not hide the bar under the cursor or keyboard focus.
             if (!bar.matches(':hover') && !bar.contains(document.activeElement)) {
                 bar.classList.remove('is-visible');
             }
@@ -351,13 +366,13 @@
         if (bar.contains(e.target)) { clearTimeout(hideTimer); bar.classList.add('is-visible'); }
     });
     document.documentElement.addEventListener('pointerleave', function (e) {
-        // Un tap tactile émet aussi un pointerleave : ne réagir qu'à la souris.
+        // A touch tap also emits pointerleave: only react to the mouse.
         if (e.pointerType && e.pointerType !== 'mouse') return;
         clearTimeout(hideTimer);
         if (!bar.contains(document.activeElement)) bar.classList.remove('is-visible');
     });
 
-    /* ── Disquette : ouvre le sélecteur du lecteur A ──────────── */
+    /* ── Disk: opens the drive A file picker ──────────────────── */
     if (diskBtn) {
         diskBtn.addEventListener('click', function () {
             if (driveInput) driveInput.click();
@@ -370,7 +385,7 @@
         });
     }
 
-    /* ── Reset protégé : double-clic ou appui long (650 ms) ───── */
+    /* ── Protected reset: double-click or long press (650 ms) ─── */
     var armed = false, armTimer = null, pressTimer = null, longFired = false;
 
     function doReset() {
@@ -381,13 +396,17 @@
         setLabel(resetBtn, S.reset, S.resetShort);
         if (typeof Emulator_Core !== 'undefined' && typeof Emulator_Core.hardReset === 'function') {
             Emulator_Core.hardReset();
+            // Replay the media loading + Auto-Run sequence after the reset.
+            if (typeof window.JSCPC_restartMediaAutoplay === 'function') {
+                window.JSCPC_restartMediaAutoplay();
+            }
             toast(S.resetDone);
         }
     }
 
     if (resetBtn) {
         resetBtn.addEventListener('click', function () {
-            if (longFired) { longFired = false; return; }   // appui long déjà traité
+            if (longFired) { longFired = false; return; }   // long press already handled
             if (armed) { doReset(); return; }
             armed = true;
             resetBtn.classList.add('is-armed');
@@ -411,13 +430,13 @@
         });
     }
 
-    /* ── Son : coupure / rétablissement du volume courant ─────── */
+    /* ── Sound: muting / restoring the current volume ─────────── */
     var muted = false, lastVolume = 75;
 
     if (soundBtn) {
         soundBtn.addEventListener('click', function () {
             if (typeof Audio_Output !== 'undefined' && typeof Audio_Output.Resume === 'function') {
-                try { Audio_Output.Resume(); } catch (e) { /* silencieux */ }
+                try { Audio_Output.Resume(); } catch (e) { /* silent */ }
             }
             muted = !muted;
             if (typeof Config_Manager !== 'undefined' && typeof Config_Manager.setVolume === 'function') {
@@ -437,9 +456,9 @@
         });
     }
 
-    /* ── Plein écran (nécessite allow="fullscreen" dans l'iframe) ──
-       Si le navigateur refuse (iframe sans autorisation), on bascule en
-       plein écran de secours : la zone émulateur prend toute la fenêtre. */
+    /* ── Fullscreen (requires allow="fullscreen" in the iframe) ────
+       If the browser refuses (iframe without permission), fall back to
+       pseudo fullscreen: the emulator area fills the whole window. */
     var pseudoFull = false;
 
     function setPseudoFullscreen(on) {
@@ -447,7 +466,7 @@
         if (stageEl) stageEl.classList.toggle('is-pseudo-fullscreen', on);
         document.documentElement.style.overflow = on ? 'hidden' : '';
         relayoutFullscreen();
-        // Le bandeau reste accessible pour ressortir (surtout au doigt).
+        // The bar stays accessible to get back out (especially with a finger).
         if (on) showBar();
     }
 
@@ -474,8 +493,8 @@
                 var res = request.call(target);
                 if (res && typeof res.catch === 'function') res.catch(fallback);
                 setTimeout(function () { if (isFullscreen()) showBar(); }, 500);
-                // Certains environnements ignorent la demande sans erreur :
-                // si aucune transition n'a eu lieu, on affiche le secours.
+                // Some environments ignore the request without an error:
+                // if no transition happened, show the fallback.
                 setTimeout(function () {
                     if (fsChanges === seen && !document.fullscreenElement &&
                         !document.webkitFullscreenElement) fallback();
