@@ -266,8 +266,9 @@ class Z80_CPU {
      * The wrappers receive the LOGICAL address; translating it to a physical
      * one is up to the trace if it needs it.
      *
-     * @param {{m1: Function, read: Function, write: Function}} trace
-     *   write(adresse, valeur, ancienneValeur)
+     * @param {{m1: Function, read: Function, write: Function, oldValue?: Function}} trace
+     *   write(adresse, valeur, ancienneValeur), oldValue(adresse) optionnel pour
+     *   fournir l'ancienne valeur (par exemple la RAM physique sous une ROM)
      * @returns {void}
      */
     brancherTrace(trace) {
@@ -278,7 +279,7 @@ class Z80_CPU {
 
         this._read  = (adresse)          => { const v = lire(adresse); trace.read(adresse, v); return v; };
         this._write = (adresse, valeur)  => {
-            const ancienne = lire(adresse);
+            const ancienne = trace.oldValue ? trace.oldValue(adresse) : lire(adresse);
             ecrire(adresse, valeur);
             trace.write(adresse, valeur, ancienne);
         };

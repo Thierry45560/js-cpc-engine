@@ -311,13 +311,21 @@ Outils de développement et de débogage : points d'arrêt (PC, registre, opcode
 pas à pas, désassemblage, lecture/écriture mémoire, trace des accès, historique des
 instructions, registres, snapshots et extraction de sprites/son.
 
-Options récentes pour le développement assisté : `--load-bin FICHIER[,ADR][:EXEC][:H]`
-charge un binaire de l'hôte en RAM (adresse ou label), `--sym FICHIER` charge des symboles
-`LABEL = HEX` utilisables comme adresses partout, `--bp-w` / `--bp-r` sont des watchpoints
-mémoire et `--bp-out` / `--bp-in` des points d'arrêt sur les ports E/S (`--trace-io` trace
-les accès E/S). `--json` produit une sortie structurée (une ligne JSON par action) et le
-code de sortie vaut `2` lorsqu'un `--run` avec point d'arrêt atteint `--timeout` sans
-l'atteindre.
+Options récentes pour le développement assisté : `--load-bin FICHIER[,ADR][:EXEC][:H][:PHYS]`
+charge un binaire de l'hôte en RAM (adresse ou label ; `:PHYS` = RAM physique) et
+`--save-bin FICHIER,ADR,LONGUEUR[:PHYS]` extrait une zone mémoire en binaire brut.
+`--sym FICHIER` charge des symboles `LABEL = HEX` (préfixes `0x`, `$`, `&`, `#`, forme
+`DEF LABEL #HEX`) utilisables comme adresses partout. `--bp-w` / `--bp-r` sont des
+watchpoints mémoire (suffixe `:change` pour ignorer les écritures identiques, `&masque`
+pour filtrer sur les bits) et `--bp-out` / `--bp-in` des points d'arrêt sur les ports E/S
+(`--trace-io` trace les accès E/S). Pour le travail image par image : `--frames N`,
+`--until-vbl`, `--bp-vbl` et `--bp-count N` (N-ième passage). `--peek-phys` /
+`--poke-phys` accèdent à la RAM physique linéaire, `--screen-hash` calcule le CRC32 de
+l'écran visible et `--screenshot ecran.png` produit un PNG natif ; `--dsk-put` accepte
+`H[,EXEC]` pour une adresse d'exécution distincte de l'adresse de chargement. `--json`
+couvre toutes les actions (une ligne JSON par action) et l'événement `--run` inclut
+`deltaTStates`, `deltaInstructions`, `framesElapsed` et le hash d'écran ; le code de sortie
+vaut `2` lorsqu'un `--run` avec point d'arrêt atteint `--timeout` sans l'atteindre.
 
 Le pilote **n'est pas un programme interactif** : chaque lancement exécute les options dans
 l'ordre où elles sont écrites, puis s'arrête et rend la main. `--run` n'est pas obligatoire

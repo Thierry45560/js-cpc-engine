@@ -313,12 +313,20 @@ Development and debugging tools: breakpoints (PC, register, opcode, memory), sin
 disassembly, memory read/write, access tracing, instruction history, registers, snapshots and
 sprite/sound extraction.
 
-Recent options for assisted development: `--load-bin FILE[,ADDR][:EXEC][:H]` loads a host
-binary into RAM (address or label), `--sym FILE` loads `LABEL = HEX` symbols usable as
-addresses everywhere, `--bp-w` / `--bp-r` are memory watchpoints and `--bp-out` /
-`--bp-in` are I/O port breakpoints (`--trace-io` traces I/O accesses). `--json` emits
-structured output (one JSON line per action) and the exit code is `2` when a `--run` with a
-breakpoint reaches `--timeout` without hitting it.
+Recent options for assisted development: `--load-bin FILE[,ADDR][:EXEC][:H][:PHYS]` loads a
+host binary into RAM (address or label; `:PHYS` = physical RAM) and
+`--save-bin FILE,ADDR,LENGTH[:PHYS]` extracts a memory region as raw binary. `--sym FILE`
+loads `LABEL = HEX` symbols (`0x`, `$`, `&`, `#` prefixes, `DEF LABEL #HEX` form)
+usable as addresses everywhere. `--bp-w` / `--bp-r` are memory watchpoints (`:change`
+ignores identical writes, `&mask` filters bits) and `--bp-out` / `--bp-in` are I/O port
+breakpoints (`--trace-io` traces I/O accesses). For frame-by-frame work: `--frames N`,
+`--until-vbl`, `--bp-vbl` and `--bp-count N` (Nth hit). `--peek-phys` / `--poke-phys`
+access linear physical RAM, `--screen-hash` computes the visible screen CRC32 and
+`--screenshot screen.png` writes a native PNG; `--dsk-put` accepts `H[,EXEC]` for an
+execution address separate from the load address. `--json` covers every action (one JSON
+line per action) and the `--run` event includes `deltaTStates`, `deltaInstructions`,
+`framesElapsed` and the screen hash; the exit code is `2` when a `--run` with a breakpoint
+reaches `--timeout` without hitting it.
 
 The driver **is not an interactive program**: each run executes the options in the order they
 are written, then stops and returns to the shell. `--run` is not required to start: it only

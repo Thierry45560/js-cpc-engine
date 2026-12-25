@@ -315,13 +315,21 @@ Herramientas de desarrollo y depuración: puntos de ruptura (PC, registro, opcod
 paso a paso, desensamblado, lectura/escritura de memoria, traza de accesos, historial de
 instrucciones, registros, snapshots y extracción de sprites/sonido.
 
-Opciones recientes para el desarrollo asistido: `--load-bin ARCHIVO[,DIR][:EXEC][:H]` carga
-un binario del host en RAM (dirección o etiqueta), `--sym ARCHIVO` carga símbolos
-`LABEL = HEX` utilizables como direcciones en todas partes, `--bp-w` / `--bp-r` son
-watchpoints de memoria y `--bp-out` / `--bp-in` puntos de ruptura en puertos E/S
-(`--trace-io` traza los accesos E/S). `--json` emite salida estructurada (una línea JSON
-por acción) y el código de salida es `2` cuando un `--run` con punto de ruptura alcanza
-`--timeout` sin activarlo.
+Opciones recientes para el desarrollo asistido: `--load-bin ARCHIVO[,DIR][:EXEC][:H][:PHYS]`
+carga un binario del host en RAM (dirección o etiqueta; `:PHYS` = RAM física) y
+`--save-bin ARCHIVO,DIR,LONGITUD[:PHYS]` extrae una zona de memoria como binario bruto.
+`--sym ARCHIVO` carga símbolos `LABEL = HEX` (prefijos `0x`, `$`, `&`, `#`, forma
+`DEF LABEL #HEX`) utilizables como direcciones en todas partes. `--bp-w` / `--bp-r` son
+watchpoints de memoria (`:change` ignora escrituras idénticas, `&máscara` filtra bits) y
+`--bp-out` / `--bp-in` puntos de ruptura en puertos E/S (`--trace-io` traza accesos E/S).
+Para trabajo imagen por imagen: `--frames N`, `--until-vbl`, `--bp-vbl` y
+`--bp-count N` (N-ésimo paso). `--peek-phys` / `--poke-phys` acceden a la RAM física
+lineal, `--screen-hash` calcula el CRC32 de la pantalla visible y
+`--screenshot pantalla.png` genera un PNG nativo; `--dsk-put` acepta `H[,EXEC]` para una
+dirección de ejecución distinta de la de carga. `--json` cubre todas las acciones (una
+línea JSON por acción) y el evento `--run` incluye `deltaTStates`, `deltaInstructions`,
+`framesElapsed` y el hash de pantalla; el código de salida es `2` cuando un `--run` con
+punto de ruptura alcanza `--timeout` sin activarlo.
 
 El piloto **no es un programa interactivo**: cada ejecución aplica las opciones en el orden
 en que están escritas y después termina y devuelve el control a la consola. `--run` no es
