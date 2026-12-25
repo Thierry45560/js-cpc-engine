@@ -39,126 +39,174 @@ const args = process.argv.slice(2);
 
 const USAGE = `cpc-pilote.mjs — pilote JS-CPC sans interface (Node 18+)
 
-Usage :
-  node cpc-pilote.mjs [options de machine] [actions, dans l'ordre écrit]
-  node cpc-pilote.mjs --cpc FICHIER [actions, dans l'ordre écrit]
+SYNOPSIS
+  node cpc-pilote.mjs [options de machine] [actions...]
+  node cpc-pilote.mjs --cpc FICHIER [options/actions...]
+  node cpc-pilote.mjs --help            (ou -h, ou --cpc help)
 
-CPC virtuel dans un fichier (persistant d'une commande à l'autre) :
-  --cpc FICHIER           fichier de la machine virtuelle : créé s'il n'existe pas,
-                          sinon repris tel quel (mémoire, CPU, écran, PSG, disquettes,
-                          clavier et file de saisie) puis réenregistré en fin de commande
-  --new                   recrée le fichier (avec les options machine / --dsk)
-  --no-save               ne réécrit pas le fichier d'état en fin de commande
+PRINCIPE
+  Le pilote est un outil en ligne de commande, sans fenêtre et sans session interactive :
+  chaque lancement exécute les options et actions dans l'ordre exact où elles sont écrites,
+  puis s'arrête et rend la main (code 0 si tout va bien, 1 en cas d'erreur d'option).
+  Deux usages :
+    1) ponctuel : une seule commande enchaîne tout (charger une disquette, taper, attendre,
+       point d'arrêt, dump, capture) ; la machine repart de zéro à chaque lancement.
+    2) persistant : --cpc jeu.cpc crée une machine complète dans un fichier ; chaque commande
+       reprend ce CPC exactement là où il en était et le réenregistre à la fin. On travaille
+       comme sur un vrai CPC, une commande à la fois.
+  Les options de machine et --timeout sont globales (où qu'elles soient placées) ; les autres
+  options sont des actions exécutées dans l'ordre de la ligne de commande.
+  Sans option, le pilote affiche cette aide et quitte.
 
-Machine (globales, où qu'elles soient placées ; servent à la création) :
-  --rom LANGUE            english (défaut), french, spanish
-  --layout US|FR|ES       clavier (défaut selon la langue du firmware)
-  --machine 6128|plus     6128 (défaut) ou CPC+
-  --ram N                  mémoire vive : 64, 128, 512 ou 4096 Ko (défaut 128)
-  --cpr FICHIER           cartouche CPC+ (implique un CPC+ ; sans --cpr : cartouche système)
-  --dsk FICHIER           disquette dans le lecteur A (au démarrage, ou insérée
-                          à ce point de la ligne avec --cpc)
-  --dsk-b FICHIER         disquette dans le lecteur B (idem)
-  --no-joystick           flèches = touches CPC au lieu de la manette (Ctrl/Alt = tir)
+CPC VIRTUEL PERSISTANT (--cpc)
+  --cpc FICHIER           fichier d'état de la machine : créé s'il n'existe pas, sinon repris
+                          tel quel (mémoire, CPU, écran, palette, PSG, disquettes insérées,
+                          clavier, file de saisie et temps émulé). L'état est réécrit
+                          automatiquement en fin de commande.
+  --new                   repart d'une machine neuve et remplace le fichier (avec les options
+                          de machine et --dsk fournies) ; nécessite --cpc.
+  --no-save               ne réécrit pas le fichier d'état en fin de commande (observation
+                          seule) ; nécessite --cpc.
+  Note : avec --cpc, --rom/--layout/--machine/--cpr ne servent qu'à la création ou avec --new ;
+  ils sont ignorés (avec avertissement) quand le fichier d'état existe déjà.
 
-Actions :
-  --wait SECONDES         exécute SECONDES secondes émulées
-  --type TEXTE            file de saisie clavier (\\r = Entrée, \\n = nouvelle ligne)
+MACHINE (options globales, prises en compte à la création)
+  --rom LANGUE            firmware : english (défaut), french, spanish
+  --layout US|FR|ES       disposition du clavier (défaut selon la langue du firmware)
+  --machine 6128|plus     6128 (défaut) ou CPC+ (464+/6128+) ; --cpr implique plus
+  --ram N                 mémoire vive : 64, 128, 512 ou 4096 Ko (défaut 128).
+                          64 = 64 Ko linéaire ; 128 = 6128 sans extension ;
+                          512 = extension Dk'tronics ; 4096 = 4 Mo. Autres valeurs refusées.
+  --cpr FICHIER           cartouche CPC+ à insérer (implique un CPC+)
+  --dsk FICHIER           disquette dans le lecteur A (au démarrage, ou insérée à cet endroit
+                          de la ligne de commande avec --cpc)
+  --dsk-b FICHIER         disquette dans le lecteur B (même fonctionnement)
+  --no-joystick           désactive le joystick ; flèches = touches CPC (Ctrl/Alt = tir)
+  --quiet                 masque les lignes de progression (les résultats demandés restent)
+
+TEMPS ÉMULÉ ET EXÉCUTION
+  --wait SECONDES         avance de SECONDES secondes émulées, de façon déterministe ; les
+                          saisies --type/--key en cours sont tapées pendant ce temps
+  --run                   exécute jusqu'au prochain point d'arrêt ou jusqu'à --timeout
+                          (sans point d'arrêt : avance simplement de --timeout secondes)
+  --until-pc ADRESSE      raccourci : --bp-pc ADRESSE puis --run
+  --cont, --resume        reprend après un point d'arrêt : exécute l'instruction courante
+                          puis repart en --run (le point d'arrêt sur le PC de départ est ignoré)
+  --ticks N, --tstates N  exécute exactement N T-states émulés (sans point d'arrêt)
+  --timeout SECONDES      durée max de chaque --run / --cont / --until-pc (défaut 30)
+  --step [N]              exécute N instructions Z80 (défaut 1) et affiche la suivante
+  --jmp ADRESSE           place le PC à ADRESSE (saut immédiat, sans exécuter)
+
+CLAVIER ET JOYSTICK
+  --type TEXTE            met TEXTE en file de saisie clavier (AutoType) ; \\r = Entrée,
+                          \\n = nouvelle ligne, \\\\ = antislash ; tapé pendant les --wait
   --enter                 appuie sur Entrée (équivaut à --type '\\r')
-  --key NOM[:MS]          appuie NOM pendant MS ms émulées (défaut 100)
+  --key NOM[:MS]          appuie sur NOM pendant MS millisecondes émulées (défaut 100)
   --keydown NOM           maintient NOM enfoncé
   --keyup NOM             relâche NOM
-  --run                   exécute jusqu'au prochain point d'arrêt ou --timeout
-  --cont, --resume        reprend après un point d'arrêt (exécute l'instruction courante puis --run)
-  --until-pc ADRESSE      raccourci : --bp-pc ADRESSE puis --run
-  --ticks N, --tstates N  exécute exactement N T-states émulés (sans points d'arrêt)
-  --timeout SECONDES      durée max de chaque --run (défaut 30 ; où qu'elle soit écrite)
-  --jmp ADRESSE           place le PC à ADRESSE (saut immédiat)
-  --step [N]              exécute N instructions (défaut 1)
-  --dump                  état complet : Z80, pile, CRTC, Gate Array, palette, PSG, sprites
+  Noms de touches : noms KeyboardEvent.code (KeyA, Digit1, Enter, F1, Numpad8…) ou alias
+  UP, DOWN, LEFT, RIGHT, SPACE, ENTER, ESC, TAB, BACKSPACE, DEL, COPY, FIRE1 (Ctrl),
+  FIRE2 (Alt), SHIFT ; ou position brute de la matrice LINE:BIT (ex. 9:4).
+
+DÉBOGAGE ET INSPECTION
+  --dump                  état complet : Z80 (registres alternés, I/R/IM/IFF), pile, CRTC,
+                          Gate Array, palette, PSG, sprites ASIC
   --regs                  liste les registres Z80 (A, F, BC, DE, HL, IX, IY, SP, PC…)
-  --reg REG=VALEUR        modifie un registre (A, F, AF, BC, DE, HL, IX, IY, SP, PC, I, R…)
-  --disasm [ADRESSE[:N]]  désassemble N instructions (défaut : au PC, 8)
+  --reg REG=VALEUR        modifie un registre : A, F, AF, BC, DE, HL, IX, IY, SP, PC, I, R,
+                          IM, IFF1, IFF2, AF', BC', DE', HL' (ex. --reg A=42 --reg PC=4000)
+  --disasm [ADRESSE[:N]]  désassemble N instructions (défaut : N=8 au PC)
   --peek ADR[:N]          lit la mémoire (vue CPU) : 1 octet ou N octets (alias --mem)
-  --peek DÉBUT-FIN        lit une plage mémoire incluse
-  --poke ADR=V1,V2,…      écrit des octets en mémoire à partir de ADR
-  --poke DÉBUT-FIN=V      remplit la plage mémoire avec V
-  --asic-ram [ADR[:N]]    lit la mémoire/registres ASIC (CPC+) : ADR[:N] ou tout (0x0000-0x0FFF)
+  --peek DÉBUT-FIN        lit une plage mémoire incluse (ex. --peek C000-C0FF)
+  --poke ADR=V1,V2,…      écrit des octets en mémoire à partir de ADR (ex. --poke 4000=3E,42,C9)
+  --poke DÉBUT-FIN=V      remplit la plage mémoire avec V (ex. --poke C000-C0FF=00)
+  --asic-ram [ADR[:N]]    lit la mémoire/registres ASIC (CPC+) : ADR[:N] ou tout (0000-0FFF)
+  --asic-ram DÉBUT-FIN    lit une plage ASIC incluse
   --asic-poke ADR=V1,…    écrit dans l'espace ASIC (sprites, palette, registres)
-  --sprites PREFIX        sprites ASIC actifs : PREFIX.txt + PREFIX-spriteN.ppm
   --sprite-list           liste les 16 sprites ASIC (position, taille, actif/inactif)
   --sprite-set N,x=V,y=V,magx=V,magy=V  modifie les attributs d'un sprite ASIC (0-15)
-  --screenshot FICHIER[:x,y,w,h]  capture d'écran PPM ou PNG (défaut 768x272)
+  --sprites PREFIX        extrait les sprites ASIC actifs : PREFIX.txt + PREFIX-spriteN.ppm
+  --trace DÉBUT-FIN[:MAX] modificateur du prochain --wait/--run : journalise les accès
+                          mémoire du Z80 dans la plage (défaut MAX 200)
+  --history N             modificateur du prochain --wait/--run : affiche les N dernières
+                          instructions exécutées avant l'arrêt (incompatible avec --trace)
+
+POINTS D'ARRÊT
+  --bp-pc ADRESSE         s'arrête quand PC = ADRESSE
+  --bp-reg REG=VALEUR     s'arrête quand REG = VALEUR (REG parmi A,F,B,C,D,E,H,L,AF,BC,DE,HL,
+                          IX,IY,SP,I,R,IM,AF',BC',DE',HL')
+  --bp-op CODE            s'arrête quand le premier octet à PC = CODE (ex. 76 = HALT)
+  --bp-mem ADRESSE=VALEUR s'arrête quand l'octet mémoire (vue CPU) vaut VALEUR
+  --bp-mem DÉBUT-FIN=VALEUR  s'arrête quand un octet de la plage vaut VALEUR
+  Plusieurs points : le premier satisfait arrête. --bp-pc/--bp-reg/--bp-op/--bp-mem ne valent
+  que pour le --run / --until-pc suivant (ou --cont), puis sont oubliés.
+  --bp-add COND           ajoute un point d'arrêt permanent, conservé dans l'état --cpc et
+                          actif pour tous les --run/--cont/--until-pc. Formes :
+                          pc=C6E5 | op=F3 | mem=C000=0F | mem=C000-C0FF=0F | A=42
+  --bp-list               liste les points d'arrêt permanents (index et condition)
+  --bp-del N              supprime le point permanent d'index N (index de --bp-list)
+  --bp-clear              supprime tous les points d'arrêt permanents
+
+SORTIES ET FICHIERS
+  --screenshot FICHIER[:x,y,w,h]  capture d'écran PPM ou PNG (défaut 768x272, recadrage optionnel)
   --audio FICHIER[:S]     enregistre S secondes émulées du PSG en WAV (défaut 5)
-  --ym FICHIER[:S]        enregistre S secondes du PSG au format YM (alias --ay)
-  --save FICHIER          sauvegarde un snapshot (.sna)
-  --load FICHIER          recharge un snapshot (.sna) — pour relancer depuis un point
-  --restart               redémarre la machine (ROM + disquettes, comme au lancement)
-  --dsk-new FICHIER[:A|B] crée une disquette vierge formatée et l'insère (A par défaut)
+  --ym FICHIER[:S]        enregistre S secondes du PSG au format YM5 (alias --ay)
+  --save FICHIER          sauvegarde un snapshot .sna
+  --load FICHIER          recharge un snapshot .sna (relance depuis ce point)
+  --restart               redémarre la machine (ROM + disquettes insérées, comme au lancement)
+  --dsk-new FICHIER[:A|B] crée une disquette vierge formatée et l'insère (lecteur A par défaut)
   --dsk-list [A|B]        liste le catalogue de la disquette du lecteur A ou B
-  --dsk-put [A:|B:]NOM,ADR,LONGUEUR  écrit NOM sur la disquette depuis la mémoire (hex)
+  --dsk-put [A:|B:]NOM,ADR,LONGUEUR[,H]  écrit NOM sur la disquette depuis la mémoire (adresse
+                          et longueur en hexadécimal) ; H ajoute un en-tête AMSDOS exécutable
   --dsk-save FICHIER[:A|B]  enregistre la disquette du lecteur au format .dsk
 
-Points d'arrêt :
-  --bp-pc ADRESSE          PC = ADRESSE
-  --bp-reg REG=VALEUR      REG parmi A,F,B,C,D,E,H,L,AF,BC,DE,HL,IX,IY,SP,I,R,IM,AF',BC',DE',HL'
-  --bp-op CODE             premier octet à PC = CODE (ex. 76 = HALT)
-  --bp-mem ADRESSE=VALEUR  octet mémoire (vue CPU) = VALEUR
-  --bp-mem DÉBUT-FIN=VALEUR  un octet de la plage vaut VALEUR
-  Plusieurs points d'arrêt : le premier satisfait arrête.
-  --bp-add COND           ajoute un point d'arrêt permanent (gardé dans l'état --cpc) :
-                           pc=C6E5 | op=F3 | mem=C000=0F | mem=C000-C0FF=0F | A=42
-  --bp-list                liste les points d'arrêt permanents (index, condition)
-  --bp-del N               supprime le point d'arrêt permanent N (index de --bp-list)
-  --bp-clear               supprime tous les points d'arrêt permanents
-  Les --bp-pc/--bp-reg/--bp-op/--bp-mem ne valent que pour le --run / --until-pc suivant ;
-  les points --bp-add restent actifs pour tous les --run / --cont / --until-pc.
+NOMBRES
+  Adresses, codes et valeurs : HEXADÉCADÉRAL, 0x ou $ facultatif, casse indifférente.
+  Secondes et millisecondes : décimal (ex. 1.5). Les plages DÉBUT-FIN sont incluses.
 
-Modificateurs de la prochaine action --wait ou --run :
-  --trace DÉBUT-FIN[:MAX]  journalise les accès mémoire du Z80 dans la plage (défaut MAX 200)
-  --history N              affiche les N dernières instructions exécutées avant l'arrêt
+ARRÊT
+  Le pilote s'arrête seul à la fin des actions (code 0) et réécrit l'état --cpc s'il y en a un.
+  Une option invalide affiche un message et termine avec le code 1.
+  Pendant une exécution longue (--run/--wait/--ticks), Ctrl+C interrompt immédiatement le
+  pilote ; l'état --cpc n'est alors pas réécrit. Pour le conserver, découpez en commandes
+  plus courtes (--timeout) ou utilisez --save avant les actions longues.
 
-Divers :
-  --quiet                 masque les lignes de progression
-  -h, --help              cette aide
+EXEMPLES
+  # Aide complète
+  node cpc-pilote.mjs --help
+  node cpc-pilote.mjs
 
-Nombres : adresses, codes et valeurs en HEXADÉCADÉRAL (0x facultatif) ;
-secondes et millisecondes en décimal. Touches : noms KeyboardEvent.code
-(KeyA, Digit1, Enter, F1, Numpad8…) ou alias UP, DOWN, LEFT, RIGHT, SPACE,
-ENTER, ESC, TAB, BACKSPACE, DEL, COPY, FIRE1 (Ctrl), FIRE2 (Alt), SHIFT ;
-ou une position brute de la matrice LINE:BIT (ex. 9:4).
+  # Ponctuel : disquette, commande tapée, attente, capture
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 10 --screenshot ecran.ppm
 
-Fonctionnement :
-  Le pilote n'ouvre pas de session interactive : il exécute les actions dans
-  l'ordre, puis s'arrête et rend la main. Sans option, il affiche cette aide.
-  --run n'est pas obligatoire : il exécute jusqu'au prochain point d'arrêt ou
-  jusqu'à --timeout (30 s émulées par défaut). Pendant une exécution longue,
-  Ctrl+C interrompt le pilote ; l'état --cpc n'est alors pas réécrit.
-
-Exemples :
-  # Un CPC virtuel dans jeu.cpc : une commande par étape
+  # CPC virtuel persistant : une commande par étape
   node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
   node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\\r' --wait 10
   node cpc-pilote.mjs --cpc jeu.cpc --key Space:300 --wait 5 --screenshot ecran.ppm
   node cpc-pilote.mjs --cpc jeu.cpc --bp-pc BE35 --run --dump
+  node cpc-pilote.mjs --cpc jeu.cpc --cont --timeout 5 --regs
   node cpc-pilote.mjs --cpc jeu.cpc --restart
 
-  # Ou tout en une ligne
-  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 10 \\
-       --key Space:300 --until-pc BE35 --dump --screenshot ecran.ppm
-  node cpc-pilote.mjs --cpr monjeu.cpr --wait 3 --sprites sortie/sprites --audio musique.wav:10
-  node cpc-pilote.mjs --load etat.sna --history 32 --until-pc 4000 --dump
-
-  # Débogueur sur un CPC virtuel
+  # Débogueur : points d'arrêt permanents, trace, historique, registres, mémoire
   node cpc-pilote.mjs --cpc jeu.cpc --ram 512 --bp-add pc=BE35 --bp-add A=42 --bp-list
   node cpc-pilote.mjs --cpc jeu.cpc --run --timeout 10 --regs --peek C000:16 --disasm
   node cpc-pilote.mjs --cpc jeu.cpc --poke C000=01,02 --reg SP=BF00 --jmp 4000 --ticks 50000
-  node cpc-pilote.mjs --cpc jeu.cpc --cont --timeout 5 --sprite-list --screenshot ecran.png
-  node cpc-pilote.mjs --cpc jeu.cpc --dsk-new disquette.dsk --poke 4000=3E,42,C9 \\
-       --dsk-put JEU.BIN,4000,3,H --dsk-list --dsk-save copie.dsk --ym musique.ym:5
-`;
+  node cpc-pilote.mjs --dsk DSK/1942.DSK --type 'RUN"1942\\r' --wait 4 --trace C000-C0FF:8 --wait 1
+  node cpc-pilote.mjs --bp-mem C000=00 --history 6 --run --timeout 10
 
-if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
+  # CPC+ : cartouche, ASIC, sprites, audio YM
+  node cpc-pilote.mjs --cpr monjeu.cpr --wait 3 --sprite-list --sprites sortie/sprites --ym musique.ym:10
+  node cpc-pilote.mjs --cpc jeu.cpc --asic-ram 2400:40 --asic-poke 0000=0F
+
+  # Fabriquer une disquette et un fichier exécutable AMSDOS
+  node cpc-pilote.mjs --cpc jeu.cpc --dsk-new disquette.dsk \\
+       --poke 4000=3E,42,C9 --dsk-put JEU.BIN,4000,3,H --dsk-list --dsk-save copie.dsk
+
+  # Snapshot : sauvegarder puis reprendre
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 8 --save etat.sna
+  node cpc-pilote.mjs --load etat.sna --history 16 --until-pc 4000 --dump`;
+
+if (args.length === 0 || args.includes('--help') || args.includes('-h')
+    || (args.length === 2 && args[0] === '--cpc' && args[1].toLowerCase() === 'help')) {
     console.log(USAGE);
     process.exit(0);
 }
