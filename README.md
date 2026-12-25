@@ -311,6 +311,14 @@ Outils de développement et de débogage : points d'arrêt (PC, registre, opcode
 pas à pas, désassemblage, lecture/écriture mémoire, trace des accès, historique des
 instructions, registres, snapshots et extraction de sprites/son.
 
+Options récentes pour le développement assisté : `--load-bin FICHIER[,ADR][:EXEC][:H]`
+charge un binaire de l'hôte en RAM (adresse ou label), `--sym FICHIER` charge des symboles
+`LABEL = HEX` utilisables comme adresses partout, `--bp-w` / `--bp-r` sont des watchpoints
+mémoire et `--bp-out` / `--bp-in` des points d'arrêt sur les ports E/S (`--trace-io` trace
+les accès E/S). `--json` produit une sortie structurée (une ligne JSON par action) et le
+code de sortie vaut `2` lorsqu'un `--run` avec point d'arrêt atteint `--timeout` sans
+l'atteindre.
+
 Le pilote **n'est pas un programme interactif** : chaque lancement exécute les options dans
 l'ordre où elles sont écrites, puis s'arrête et rend la main. `--run` n'est pas obligatoire
 pour démarrer : il demande seulement d'exécuter jusqu'au prochain point d'arrêt ou jusqu'à

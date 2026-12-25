@@ -222,17 +222,18 @@ class Z80_CPU {
         if (this.isPrefixCB) {
             opcode = this.fetchOpcode(); this.isPrefixCB = false; this.isPrefix = true; this.opcodes[opcode]();
         } else if (this.interruptPending) {
-            // Instruction-start tracking, in priority order
-            // history > trace > hook. Deliberately INLINE (not a call):
-            // this is the hot loop. The same block appears below — any fix
-            // must be applied to both places.
+            // Instruction-start tracking: history is filled inline (not a
+            // call), and trace/hook still receive the instruction start when
+            // present. Deliberately INLINE: this is the hot loop. The same
+            // block appears below — any fix must be applied to both places.
             const historique = this.historiquePc;
             if (historique !== null) {
                 historique[this.historiqueIdx] = this.regPC;
                 this.historiqueIdx = (this.historiqueIdx + 1) & this.historiqueMasque;
                 if (this.historiqueRemplis < this.historiqueTaille) this.historiqueRemplis++;
-            } else if (this.trace) this.trace.m1(this.regPC);
-            else if (this.onInstruction) this.onInstruction(this.regPC);
+            }
+            if (this.trace) this.trace.m1(this.regPC);
+            else if (historique === null && this.onInstruction) this.onInstruction(this.regPC);
 
             this.isPrefix = true;
             opcode = this.fetchOpcode(); this.iff2 = this.iff1 = 1; this.interruptPending = false; this.opcodes[opcode]();
@@ -246,8 +247,9 @@ class Z80_CPU {
                 historique[this.historiqueIdx] = this.regPC;
                 this.historiqueIdx = (this.historiqueIdx + 1) & this.historiqueMasque;
                 if (this.historiqueRemplis < this.historiqueTaille) this.historiqueRemplis++;
-            } else if (this.trace) this.trace.m1(this.regPC);
-            else if (this.onInstruction) this.onInstruction(this.regPC);
+            }
+            if (this.trace) this.trace.m1(this.regPC);
+            else if (historique === null && this.onInstruction) this.onInstruction(this.regPC);
 
             this.isPrefix = true;
             opcode = this.fetchOpcode(); this.opcodes[opcode]();
@@ -265,6 +267,7 @@ class Z80_CPU {
      * one is up to the trace if it needs it.
      *
      * @param {{m1: Function, read: Function, write: Function}} trace
+     *   write(adresse, valeur, ancienneValeur)
      * @returns {void}
      */
     brancherTrace(trace) {
@@ -274,7 +277,11 @@ class Z80_CPU {
         const ecrire = this._writeBus;
 
         this._read  = (adresse)          => { const v = lire(adresse); trace.read(adresse, v); return v; };
-        this._write = (adresse, valeur)  => { ecrire(adresse, valeur); trace.write(adresse, valeur); };
+        this._write = (adresse, valeur)  => {
+            const ancienne = lire(adresse);
+            ecrire(adresse, valeur);
+            trace.write(adresse, valeur, ancienne);
+        };
         this.trace  = trace;
     }
 

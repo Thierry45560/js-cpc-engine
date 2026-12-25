@@ -47,7 +47,8 @@ SYNOPSIS
 PRINCIPE
   Le pilote est un outil en ligne de commande, sans fenêtre et sans session interactive :
   chaque lancement exécute les options et actions dans l'ordre exact où elles sont écrites,
-  puis s'arrête et rend la main (code 0 si tout va bien, 1 en cas d'erreur d'option).
+  puis s'arrête et rend la main (code 0 si tout va bien, 2 si un --run avec point d'arrêt
+  atteint --timeout sans l'atteindre, 1 en cas d'erreur d'option ou de fichier).
   Deux usages :
     1) ponctuel : une seule commande enchaîne tout (charger une disquette, taper, attendre,
        point d'arrêt, dump, capture) ; la machine repart de zéro à chaque lancement.
@@ -69,6 +70,24 @@ CPC VIRTUEL PERSISTANT (--cpc)
                           seule) ; nécessite --cpc.
   Note : avec --cpc, --rom/--layout/--machine/--cpr ne servent qu'à la création ou avec --new ;
   ils sont ignorés (avec avertissement) quand le fichier d'état existe déjà.
+
+BINAIRES HÔTE ET SYMBOLES
+  --load-bin FICHIER[,ADR][:EXEC][:H]
+                          charge un binaire de l'hôte en RAM (écriture mémoire du Z80, donc
+                          bien en RAM même si une ROM est visible). ADR est une adresse
+                          hexadécimale ou un label --sym. :EXEC place PC à EXEC après charge.
+                          Sans ADR (ou avec :H), lit l'en-tête AMSDOS (128 octets) et prend
+                          l'adresse et la longueur du fichier. Si H est le premier champ
+                          après la virgule (FICHIER,H:EXEC), ADR est omis et EXEC suit.
+                          Exemples : --load-bin jeu.bin,4000:4000 · --load-bin jeu.bin
+                          · --load-bin jeu.bin,4000:H · --load-bin jeu.bin,H:main
+  --sym FICHIER           charge un fichier de symboles simple (LABEL = HEX, LABEL EQU HEX,
+                          LABEL: HEX ; commentaires ; et //). Utilisable partout où une
+                          adresse est attendue : --bp-pc main_loop, --bp-w player_x,
+                          --disasm draw_sprite, --peek score, --poke var=00, --jmp start,
+                          --trace 4000-400F, --load-bin jeu.bin,start:start. Les labels
+                          apparaissent dans --history, --disasm et les messages d'arrêt.
+                          Plusieurs --sym sont cumulables.
 
 MACHINE (options globales, prises en compte à la création)
   --rom LANGUE            firmware : english (défaut), french, spanish
@@ -127,21 +146,35 @@ DÉBOGAGE ET INSPECTION
   --sprites PREFIX        extrait les sprites ASIC actifs : PREFIX.txt + PREFIX-spriteN.ppm
   --trace DÉBUT-FIN[:MAX] modificateur du prochain --wait/--run : journalise les accès
                           mémoire du Z80 dans la plage (défaut MAX 200)
+  --trace-io[=PORT[:MAX]] modificateur du prochain --wait/--run/--ticks : journalise les
+                          accès E/S IN/OUT (port et valeur) ; =PORT filtre un port
+  --trace-limit N         limite le nombre d'entrées affichées des traces (défaut 200)
   --history N             modificateur du prochain --wait/--run : affiche les N dernières
-                          instructions exécutées avant l'arrêt (incompatible avec --trace)
+                          instructions exécutées avant l'arrêt (compatible avec --trace)
 
 POINTS D'ARRÊT
   --bp-pc ADRESSE         s'arrête quand PC = ADRESSE
-  --bp-reg REG=VALEUR     s'arrête quand REG = VALEUR (REG parmi A,F,B,C,D,E,H,L,AF,BC,DE,HL,
-                          IX,IY,SP,I,R,IM,AF',BC',DE',HL')
+  --bp-reg REG=VALEUR     s'arrête selon REG (A,F,B,C,D,E,H,L,AF,BC,DE,HL,IX,IY,SP,I,R,IM,
+                          AF',BC',DE',HL') ; opérateurs acceptés : =, !=, <, <=, >, >= et &
+                          (ex. --bp-reg SP<B000, --bp-reg A&01, --bp-reg D!=0)
   --bp-op CODE            s'arrête quand le premier octet à PC = CODE (ex. 76 = HALT)
   --bp-mem ADRESSE=VALEUR s'arrête quand l'octet mémoire (vue CPU) vaut VALEUR
   --bp-mem DÉBUT-FIN=VALEUR  s'arrête quand un octet de la plage vaut VALEUR
-  Plusieurs points : le premier satisfait arrête. --bp-pc/--bp-reg/--bp-op/--bp-mem ne valent
-  que pour le --run / --until-pc suivant (ou --cont), puis sont oubliés.
+  --bp-w ADR[-FIN][=VAL]  watchpoint : s'arrête après l'instruction qui écrit dans la plage
+                          (si VAL est donné, seulement quand la nouvelle valeur vaut VAL) ;
+                          affiche le PC, l'ancienne et la nouvelle valeur
+  --bp-r ADR[-FIN][=VAL]  watchpoint : s'arrête après l'instruction qui lit dans la plage
+                          (si VAL est donné, seulement quand la valeur lue vaut VAL)
+  --bp-out PORT[=VAL]     s'arrête après une écriture sur le port E/S (ex. 7F00 Gate Array,
+                          BC00/BD00 CRTC, F400 PPI, FA7E FDC, DF00 PSG)
+  --bp-in PORT[=VAL]      s'arrête après une lecture sur le port E/S
+  Plusieurs points : le premier satisfait arrête. --bp-pc/--bp-reg/--bp-op/--bp-mem/--bp-w/
+  --bp-r/--bp-out/--bp-in ne valent que pour le --run / --until-pc suivant (ou --cont), puis
+  sont oubliés.
   --bp-add COND           ajoute un point d'arrêt permanent, conservé dans l'état --cpc et
                           actif pour tous les --run/--cont/--until-pc. Formes :
-                          pc=C6E5 | op=F3 | mem=C000=0F | mem=C000-C0FF=0F | A=42
+                          pc=C6E5 | op=F3 | mem=C000=0F | mem=C000-C0FF=0F | A=42 | SP<B000
+                          | write=C000 | write=C000-C0FF | read=C000 | out=7F00=0F | in=7F00
   --bp-list               liste les points d'arrêt permanents (index et condition)
   --bp-del N              supprime le point permanent d'index N (index de --bp-list)
   --bp-clear              supprime tous les points d'arrêt permanents
@@ -159,12 +192,25 @@ SORTIES ET FICHIERS
                           et longueur en hexadécimal) ; H ajoute un en-tête AMSDOS exécutable
   --dsk-save FICHIER[:A|B]  enregistre la disquette du lecteur au format .dsk
 
+SORTIE STRUCTURÉE (--json) ET CODES DE SORTIE
+  --json                  émet une ligne JSON par action au lieu du texte pour : --regs,
+                          --run/--wait/--cont/--until-pc, --dump, --disasm, --peek,
+                          --bp-add/--bp-list/--bp-del/--bp-clear, --sprite-list, --dsk-list,
+                          --audio, --ym et --load-bin. L'événement --run contient hit, reason,
+                          missed, pc, tStates, breakpoint, event (watchpoint ou E/S), et
+                          history/trace/traceIo s'ils sont demandés. Les lignes de progression
+                          sont masquées ; les erreurs restent sur stderr.
+  Codes de sortie : 0 = OK ou point d'arrêt atteint ; 2 = un --run/--cont/--until-pc avec
+  point(s) d'arrêt a atteint --timeout sans les déclencher ; 1 = erreur d'option ou fichier.
+
 NOMBRES
-  Adresses, codes et valeurs : HEXADÉCADÉRAL, 0x ou $ facultatif, casse indifférente.
+  Adresses, codes et valeurs : HEXADÉCADÉRAL, 0x, $ ou & facultatif, suffixe h accepté, casse
+  indifférente. Les labels chargés par --sym sont acceptés comme adresses.
   Secondes et millisecondes : décimal (ex. 1.5). Les plages DÉBUT-FIN sont incluses.
 
 ARRÊT
-  Le pilote s'arrête seul à la fin des actions (code 0) et réécrit l'état --cpc s'il y en a un.
+  Le pilote s'arrête seul à la fin des actions (code 0, ou 2 si un point d'arrêt attendu a
+  expiré) et réécrit l'état --cpc s'il y en a un.
   Une option invalide affiche un message et termine avec le code 1.
   Pendant une exécution longue (--run/--wait/--ticks), Ctrl+C interrompt immédiatement le
   pilote ; l'état --cpc n'est alors pas réécrit. Pour le conserver, découpez en commandes
@@ -201,6 +247,15 @@ EXEMPLES
   node cpc-pilote.mjs --cpc jeu.cpc --dsk-new disquette.dsk \\
        --poke 4000=3E,42,C9 --dsk-put JEU.BIN,4000,3,H --dsk-list --dsk-save copie.dsk
 
+  # Binaire hôte, symboles, watchpoint et JSON
+  node cpc-pilote.mjs --sym jeu.sym --load-bin jeu.bin,start:start --bp-w player_x --run --json
+  node cpc-pilote.mjs --load-bin jeu.bin,H:main --regs --json
+  node cpc-pilote.mjs --dsk DSK/JEU.DSK --bp-pc main_loop --run --timeout 5 --json
+
+  # Ports E/S : Gate Array, CRTC, PPI, FDC, PSG
+  node cpc-pilote.mjs --cpc jeu.cpc --bp-out 7F00=0F --run --json
+  node cpc-pilote.mjs --cpc jeu.cpc --trace-io=7F00:20 --wait 1
+
   # Snapshot : sauvegarder puis reprendre
   node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 8 --save etat.sna
   node cpc-pilote.mjs --load etat.sna --history 16 --until-pc 4000 --dump`;
@@ -224,11 +279,92 @@ function hex(v, n = 4) {
     return (v >>> 0).toString(16).toUpperCase().padStart(n, '0');
 }
 
-/** Nombre hexadécimal (0x ou $ facultatif). */
+/** Nombre hexadécimal (0x, $ ou & facultatif, suffixe h accepté). */
 function hexNum(s, what = 'nombre') {
-    const t = String(s).trim().replace(/^\$/, '0x');
+    let t = String(s).trim();
+    if (t.startsWith('$') || t.startsWith('&')) t = '0x' + t.slice(1);
+    else if (/^[0-9a-f]+h$/i.test(t)) t = '0x' + t.slice(0, -1);
     if (!/^(0x)?[0-9a-f]+$/i.test(t)) fail(`${what} invalide : « ${s} » (hexadécimal attendu)`);
     return parseInt(t, 16);
+}
+
+// Table de symboles chargée par --sym (LABEL = HEX).
+const symbols = new Map();
+const symbolsUpper = new Map();
+const labelByAddr = new Map();
+
+function loadSymFile(file) {
+    const full = path.resolve(process.cwd(), file);
+    if (!fs.existsSync(full)) fail(`--sym : fichier introuvable : ${full}`);
+    const text = fs.readFileSync(full, 'utf8');
+    let count = 0;
+    for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.replace(/;.*$/, '').replace(/\/\/.*$/, '').trim();
+        if (!line || line.startsWith('#')) continue;
+        let m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s+(?:equ\s+)?[=:]?\s*([&#$]?[0-9A-Fa-f]+h?)$/i.exec(line);
+        if (!m) m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s*[:=]\s*([&#$]?[0-9A-Fa-f]+h?)$/i.exec(line);
+        if (!m) continue;
+        const label = m[1];
+        if (/^(org|db|dw|defb|defw|include|incbin)$/i.test(label)) continue;
+        const value = hexNum(m[2], 'adresse de symbole') & 0xFFFF;
+        symbols.set(label, value);
+        if (!symbolsUpper.has(label.toUpperCase())) symbolsUpper.set(label.toUpperCase(), value);
+        if (!labelByAddr.has(value)) labelByAddr.set(value, label);
+        count++;
+    }
+    return count;
+}
+
+function resolveSymbol(name) {
+    const k = String(name).trim();
+    if (symbols.has(k)) return symbols.get(k);
+    return symbolsUpper.get(k.toUpperCase());
+}
+
+/** Adresse : hexadécimale ou nom de symbole chargé par --sym. */
+function addrNum(s, what = 'adresse') {
+    const v = resolveSymbol(s);
+    if (v !== undefined) return v & 0xFFFF;
+    return hexNum(s, what) & 0xFFFF;
+}
+
+function symbolFor(addr) {
+    return labelByAddr.get(addr & 0xFFFF);
+}
+
+function fmtAddr(addr) {
+    const a = addr & 0xFFFF;
+    const lab = symbolFor(a);
+    return lab ? `${hex(a)} <${lab}>` : hex(a);
+}
+
+function parseLoadBinSpec(raw) {
+    const s = String(raw).trim();
+    const comma = s.indexOf(',');
+    const file = comma < 0 ? s : s.slice(0, comma).trim();
+    const rest = comma < 0 ? '' : s.slice(comma + 1).trim();
+    if (!file) fail('--load-bin attend FICHIER[,ADRESSE][:EXEC][:H]');
+    if (!rest) return { file, addrSpec: null, pcSpec: null, useHeader: true };
+    const parts = rest.split(':').map((x) => x.trim()).filter(Boolean);
+    let useHeader = false;
+    const tokens = [];
+    for (const part of parts) {
+        if (/^(?:h|header|amsdos)$/i.test(part)) useHeader = true;
+        else tokens.push(part);
+    }
+    // FICHIER,ADR[:EXEC][:H] ; ou FICHIER,H[:EXEC] (le premier H remplace ADR).
+    const headerFirst = /^(?:h|header|amsdos)(?:$|:)/i.test(rest);
+    let addrSpec = null, pcSpec = null;
+    if (headerFirst) {
+        if (tokens.length > 1) fail(`--load-bin : spécification en trop « ${raw} »`);
+        pcSpec = tokens[0] || null;
+        useHeader = true;
+    } else {
+        addrSpec = tokens[0] || null;
+        pcSpec = tokens[1] || null;
+        if (tokens.length > 2) fail(`--load-bin : spécification en trop « ${raw} »`);
+    }
+    return { file, addrSpec, pcSpec, useHeader };
 }
 
 function decNum(s, what = 'nombre') {
@@ -278,21 +414,65 @@ function parsePokeSpec(s, what = '--poke') {
     const values = rawVals.map((v) => hexNum(v, 'valeur') & 0xFF);
     if (left.includes('-')) {
         const [a, b] = left.split('-');
-        const lo = hexNum(a, 'adresse') & 0xFFFF;
-        const hi = hexNum(b, 'adresse') & 0xFFFF;
+        const lo = addrNum(a, 'adresse');
+        const hi = addrNum(b, 'adresse');
         if (hi < lo) fail(`${what} : plage inversée ${left}`);
         return { lo, hi, values: [values[0]], fill: true };
     }
-    return { lo: hexNum(left, 'adresse') & 0xFFFF, hi: null, values, fill: false };
+    return { lo: addrNum(left, 'adresse'), hi: null, values, fill: false };
 }
 
-/** « pc=C6E5 », « op=F3 », « mem=C000=0F », « reg=A=42 » ou « A=42 » → point d'arrêt. */
+function parseRegBpSpec(raw) {
+    const s = String(raw).trim();
+    const m = /^([^=!<>&]+?)\s*(!=|<=|>=|=|<|>|&)\s*(.+)$/.exec(s);
+    if (!m) fail(`point d'arrêt registre invalide : « ${raw} » (ex. A=42, SP<B000, A!=0, D&01)`);
+    const reg = normalizeReg(m[1]);
+    if (!isKnownReg(reg)) fail(`point d'arrêt : registre inconnu « ${reg} »`);
+    const op = m[2];
+    const value = hexNum(m[3], 'valeur');
+    const width = REG_16.includes(reg) || REG_ALT16.includes(reg) ? 4 : 2;
+    return { kind: 'reg', reg, op, value, label: `reg ${reg}${op}${hex(value, width)}` };
+}
+
+function parseWatchSpec(raw, kind, what = 'watchpoint') {
+    let zone = String(raw).trim();
+    let value = null;
+    const eq = zone.indexOf('=');
+    if (eq >= 0) {
+        value = hexNum(zone.slice(eq + 1), 'valeur') & 0xFF;
+        zone = zone.slice(0, eq).trim();
+    }
+    let lo, hi;
+    if (zone.includes('-')) {
+        const [a, b] = zone.split('-');
+        lo = addrNum(a, 'adresse');
+        hi = addrNum(b, 'adresse');
+    } else {
+        lo = hi = addrNum(zone, 'adresse');
+    }
+    if (hi < lo) fail(`${what} : plage inversée ${zone}`);
+    const lbl = kind === 'write' ? 'write' : 'read';
+    return {
+        kind, lo, hi, value,
+        label: `${lbl} ${lo === hi ? hex(lo) : `${hex(lo)}-${hex(hi)}`}${value === null ? '' : '=' + hex(value, 2)}`,
+    };
+}
+
+function parsePortBpSpec(raw, kind) {
+    const s = String(raw).trim();
+    const eq = s.indexOf('=');
+    const port = addrNum(eq < 0 ? s : s.slice(0, eq), 'port') & 0xFFFF;
+    const value = eq < 0 ? null : hexNum(s.slice(eq + 1), 'valeur') & 0xFF;
+    return { kind, port, value, label: `${kind} ${hex(port)}${value === null ? '' : '=' + hex(value, 2)}` };
+}
+
+/** « pc=C6E5 », « op=F3 », « mem=C000=0F », « reg=A=42 », « A=42 », « write=C000 », « out=7F00=0F » → point d'arrêt. */
 function parseBpSpec(raw) {
     const s = String(raw).trim();
     let m;
     if ((m = /^pc\s*[:=]\s*(.+)$/i.exec(s))) {
-        const addr = hexNum(m[1], 'adresse') & 0xFFFF;
-        return { kind: 'pc', value: addr, label: `pc=${hex(addr)}` };
+        const addr = addrNum(m[1], 'adresse');
+        return { kind: 'pc', value: addr, label: `pc=${fmtAddr(addr)}` };
     }
     if ((m = /^op(?:code)?\s*[:=]\s*(.+)$/i.exec(s))) {
         const code = hexNum(m[1], 'opcode') & 0xFF;
@@ -301,14 +481,20 @@ function parseBpSpec(raw) {
     if ((m = /^mem\s*[:=]\s*(.+)$/i.exec(s))) {
         return parseBpMemSpec(m[1]);
     }
+    if ((m = /^(?:w|write)\s*[:=]\s*(.+)$/i.exec(s))) {
+        return parseWatchSpec(m[1], 'write', 'point d\'arrêt écriture');
+    }
+    if ((m = /^(?:r|read)\s*[:=]\s*(.+)$/i.exec(s))) {
+        return parseWatchSpec(m[1], 'read', 'point d\'arrêt lecture');
+    }
+    if ((m = /^out\s*[:=]\s*(.+)$/i.exec(s))) {
+        return parsePortBpSpec(m[1], 'out');
+    }
+    if ((m = /^in\s*[:=]\s*(.+)$/i.exec(s))) {
+        return parsePortBpSpec(m[1], 'in');
+    }
     const rest = (m = /^reg\s*[:=]\s*(.+)$/i.exec(s)) ? m[1] : s;
-    const eq = rest.indexOf('=');
-    if (eq < 0) fail(`point d'arrêt invalide : « ${raw} » (ex. pc=C6E5, op=F3, mem=C000=0F, A=42)`);
-    const reg = normalizeReg(rest.slice(0, eq));
-    if (!isKnownReg(reg)) fail(`point d'arrêt : registre inconnu « ${reg} »`);
-    const value = hexNum(rest.slice(eq + 1), 'valeur');
-    const width = REG_16.includes(reg) || REG_ALT16.includes(reg) ? 4 : 2;
-    return { kind: 'reg', reg, value, label: `reg ${reg}=${hex(value, width)}` };
+    return parseRegBpSpec(rest);
 }
 
 function parseBpMemSpec(spec) {
@@ -318,12 +504,12 @@ function parseBpMemSpec(spec) {
     const value = hexNum(spec.slice(eq + 1), 'valeur') & 0xFF;
     if (zone.includes('-')) {
         const [a, b] = zone.split('-');
-        const lo = hexNum(a, 'adresse') & 0xFFFF;
-        const hi = hexNum(b, 'adresse') & 0xFFFF;
+        const lo = addrNum(a, 'adresse');
+        const hi = addrNum(b, 'adresse');
         if (hi < lo) fail(`point d'arrêt mémoire : plage inversée ${zone}`);
         return { kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}-${hex(hi)}=${hex(value, 2)}` };
     }
-    const lo = hexNum(zone, 'adresse') & 0xFFFF;
+    const lo = addrNum(zone, 'adresse');
     return { kind: 'mem', lo, hi: lo, value, label: `mem ${hex(lo)}=${hex(value, 2)}` };
 }
 
@@ -346,17 +532,30 @@ function normalizeRamKB(v) {
     return 128;
 }
 let runTimeout = 30;
+let jsonMode = false;
+let breakpointMissed = false;
 const actions = [];
 const fileOpts = { path: null, forceNew: false, noSave: false };
 const explicitMachineOpts = new Set();
 let pendingBps = [];
 let savedBps = []; // points d'arrêt permanents (--bp-add), sauvegardés dans l'état --cpc
-let pendingMods = { trace: null, historyN: 0 };
+let pendingMods = { trace: null, traceIo: null, historyN: 0, traceLimit: null };
 
 function takeMods() {
     const m = pendingMods;
-    pendingMods = { trace: null, historyN: 0 };
+    pendingMods = { trace: null, traceIo: null, historyN: 0, traceLimit: null };
     return m;
+}
+
+// --sym est chargé avant l'analyse pour que les labels soient utilisables
+// partout (--bp-pc main_loop, --disasm draw_sprite, --peek score…).
+for (let si = 0; si < args.length; si++) {
+    if (args[si] === '--sym') {
+        if (si + 1 >= args.length) fail("l'option --sym attend une valeur");
+        loadSymFile(args[++si]);
+    } else if (args[si].startsWith('--sym=')) {
+        loadSymFile(args[si].slice('--sym='.length));
+    }
 }
 
 for (let i = 0; i < args.length; i++) {
@@ -462,6 +661,9 @@ for (let i = 0; i < args.length; i++) {
         }
         case '--no-joystick': flag(); machineOpts.joystick = false; break;
         case '--quiet': flag(); machineOpts.quiet = true; break;
+        case '--json': flag(); jsonMode = true; break;
+        case '--sym': val(); break; // déjà chargé par le pré-scan
+        case '--load-bin': actions.push({ type: 'loadBin', ...parseLoadBinSpec(val()) }); break;
 
         // ---- exécution ---------------------------------------------------
         case '--wait': {
@@ -483,8 +685,8 @@ for (let i = 0; i < args.length; i++) {
             break;
         }
         case '--until-pc': {
-            const addr = hexNum(val(), 'adresse');
-            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${hex(addr)}` });
+            const addr = addrNum(val(), 'adresse');
+            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${fmtAddr(addr)}` });
             actions.push({ type: 'run', label: 'run', useTimeout: true, includeSaved: true, bps: pendingBps.slice(), ...takeMods() });
             pendingBps = [];
             break;
@@ -495,7 +697,7 @@ for (let i = 0; i < args.length; i++) {
             actions.push({ type: 'run', label: 'ticks', ticks: n, bps: [], ...takeMods() });
             break;
         }
-        case '--jmp': actions.push({ type: 'jmp', addr: hexNum(val(), 'adresse') & 0xFFFF }); break;
+        case '--jmp': actions.push({ type: 'jmp', addr: addrNum(val(), 'adresse') }); break;
         case '--timeout': runTimeout = decNum(val(), 'durée de --timeout'); break; // globale, dernier gagne
         case '--step': {
             const n = inline !== null ? decNum(inline, 'nombre de pas') : (args[i + 1] && /^\d+$/.test(args[i + 1]) ? decNum(args[++i]) : 1);
@@ -505,44 +707,21 @@ for (let i = 0; i < args.length; i++) {
 
         // ---- points d'arrêt ----------------------------------------------
         case '--bp-pc': {
-            const addr = hexNum(val(), 'adresse');
-            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${hex(addr)}` });
+            const addr = addrNum(val(), 'adresse');
+            pendingBps.push({ kind: 'pc', value: addr, label: `pc=${fmtAddr(addr)}` });
             break;
         }
-        case '--bp-reg': {
-            const s = val();
-            const eq = s.indexOf('=');
-            if (eq < 0) fail(`--bp-reg attend REG=VALEUR (reçu « ${s} »)`);
-            const reg = s.slice(0, eq).trim().toUpperCase().replace('’', "'");
-            const value = hexNum(s.slice(eq + 1), 'valeur');
-            const width = ['A', 'F', 'B', 'C', 'D', 'E', 'H', 'L', 'I', 'R', 'IM', 'IFF1', 'IFF2'].includes(reg) ? 2 : 4;
-            pendingBps.push({ kind: 'reg', reg, value, label: `reg ${reg}=${hex(value, width)}` });
-            break;
-        }
+        case '--bp-reg': pendingBps.push(parseRegBpSpec(val())); break;
         case '--bp-op': {
             const code = hexNum(val(), 'opcode');
             pendingBps.push({ kind: 'op', value: code & 0xFF, label: `opcode ${hex(code & 0xFF, 2)}` });
             break;
         }
-        case '--bp-mem': {
-            const s = val();
-            const eq = s.indexOf('=');
-            if (eq < 0) fail(`--bp-mem attend ADRESSE=VALEUR ou DÉBUT-FIN=VALEUR (reçu « ${s} »)`);
-            const spec = s.slice(0, eq).trim();
-            const value = hexNum(s.slice(eq + 1), 'valeur') & 0xFF;
-            let lo, hi;
-            if (spec.includes('-')) {
-                const [a, b] = spec.split('-');
-                lo = hexNum(a, 'adresse') & 0xFFFF;
-                hi = hexNum(b, 'adresse') & 0xFFFF;
-                if (hi < lo) fail(`--bp-mem : plage inversée ${spec}`);
-                pendingBps.push({ kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}-${hex(hi)}=${hex(value, 2)}` });
-            } else {
-                lo = hi = hexNum(spec, 'adresse') & 0xFFFF;
-                pendingBps.push({ kind: 'mem', lo, hi, value, label: `mem ${hex(lo)}=${hex(value, 2)}` });
-            }
-            break;
-        }
+        case '--bp-mem': pendingBps.push(parseBpMemSpec(val())); break;
+        case '--bp-w': pendingBps.push(parseWatchSpec(val(), 'write', '--bp-w')); break;
+        case '--bp-r': pendingBps.push(parseWatchSpec(val(), 'read', '--bp-r')); break;
+        case '--bp-out': pendingBps.push(parsePortBpSpec(val(), 'out')); break;
+        case '--bp-in': pendingBps.push(parsePortBpSpec(val(), 'in')); break;
         case '--bp-add': {
             const bp = parseBpSpec(val());
             actions.push({ type: 'bpAdd', bp });
@@ -571,11 +750,30 @@ for (let i = 0; i < args.length; i++) {
             const m = /^([^-]+)-([^:]+)(?::(\d+))?$/.exec(s);
             if (!m) fail(`--trace attend DÉBUT-FIN[:MAX] (reçu « ${s} »)`);
             pendingMods.trace = {
-                lo: hexNum(m[1], 'début de plage') & 0xFFFF,
-                hi: hexNum(m[2], 'fin de plage') & 0xFFFF,
-                max: m[3] ? Math.max(1, Number(m[3])) : 200,
+                lo: addrNum(m[1], 'début de plage'),
+                hi: addrNum(m[2], 'fin de plage'),
+                max: m[3] ? Math.max(1, Number(m[3])) : (pendingMods.traceLimit || 200),
             };
             if (pendingMods.trace.hi < pendingMods.trace.lo) fail(`--trace : plage inversée ${s}`);
+            break;
+        }
+        case '--trace-io': {
+            let port = null;
+            let max = pendingMods.traceLimit || 200;
+            if (inline !== null) {
+                const m = /^([0-9a-fx$&]*)(?::(\d+))?$/i.exec(inline.trim());
+                if (!m || (!m[1] && !m[2])) fail(`--trace-io attend [PORT][:MAX] (reçu « ${inline} »)`);
+                if (m[1]) port = addrNum(m[1], 'port') & 0xFFFF;
+                if (m[2]) max = Math.max(1, Number(m[2]));
+            }
+            pendingMods.traceIo = { port, max };
+            break;
+        }
+        case '--trace-limit': {
+            const n = Math.max(1, Math.round(decNum(val(), 'limite de trace')));
+            pendingMods.traceLimit = n;
+            if (pendingMods.trace) pendingMods.trace.max = n;
+            if (pendingMods.traceIo) pendingMods.traceIo.max = n;
             break;
         }
 
@@ -612,16 +810,16 @@ for (let i = 0; i < args.length; i++) {
         case '--peek':
         case '--mem': {
             const s = val().trim();
-            const range = /^([0-9a-fx$]+)-([0-9a-fx$]+)$/i.exec(s);
-            if (range) {
-                const lo = hexNum(range[1], 'adresse') & 0xFFFF;
-                const hi = hexNum(range[2], 'adresse') & 0xFFFF;
+            const range = /^([^:]+)-([^:]+)$/.exec(s);
+            if (range && resolveSymbol(s) === undefined) {
+                const lo = addrNum(range[1], 'adresse');
+                const hi = addrNum(range[2], 'adresse');
                 if (hi < lo) fail(`${arg} : plage inversée ${s}`);
                 actions.push({ type: 'peek', addr: lo, count: hi - lo + 1 });
             } else {
                 const m = /^([^:]+)(?::(\d+))?$/.exec(s);
                 if (!m) fail(`${arg} attend ADRESSE[:N] ou DÉBUT-FIN (reçu « ${s} »)`);
-                const addr = hexNum(m[1], 'adresse') & 0xFFFF;
+                const addr = addrNum(m[1], 'adresse');
                 const count = m[2] ? Math.max(1, decNum(m[2], 'nombre')) : 1;
                 actions.push({ type: 'peek', addr, count });
             }
@@ -684,15 +882,14 @@ for (let i = 0; i < args.length; i++) {
         // ---- sorties -----------------------------------------------------
         case '--dump': flag(); actions.push({ type: 'dump' }); break;
         case '--disasm': {
-            if (inline !== null) {
-                const m = /^([^:]+)(?::(\d+))?$/.exec(inline);
-                if (!m) fail(`--disasm attend ADRESSE[:N] (reçu « ${inline} »)`);
-                actions.push({ type: 'disasm', addr: hexNum(m[1], 'adresse'), count: m[2] ? Number(m[2]) : 8 });
-            } else if (args[i + 1] && !args[i + 1].startsWith('--') && /^[0-9a-fx$]+(?::\d+)?$/i.test(args[i + 1])) {
-                const m = /^([^:]+)(?::(\d+))?$/.exec(args[++i]);
-                actions.push({ type: 'disasm', addr: hexNum(m[1], 'adresse'), count: m[2] ? Number(m[2]) : 8 });
-            } else {
+            let spec = inline;
+            if (spec === null && args[i + 1] && !args[i + 1].startsWith('--')) spec = args[++i];
+            if (spec === null) {
                 actions.push({ type: 'disasm', addr: null, count: 8 });
+            } else {
+                const m = /^([^:]+)(?::(\d+))?$/.exec(spec.trim());
+                if (!m) fail(`--disasm attend ADRESSE[:N] (reçu « ${spec} »)`);
+                actions.push({ type: 'disasm', addr: addrNum(m[1], 'adresse'), count: m[2] ? Math.max(1, Number(m[2])) : 8 });
             }
             break;
         }
@@ -829,7 +1026,7 @@ ROM_Manager.ramExpansion = false;
 const read8 = (a) => ROM_Manager.readMemory(a & 0xFFFF);
 const TICKS_PER_SECOND = 1_000_000; // un tick = 1 µs émulée (voir la boucle d'émulation)
 
-const log = (...a) => { if (!machineOpts.quiet) console.log(...a); };
+const log = (...a) => { if (!machineOpts.quiet && !jsonMode) console.log(...a); };
 const out = (...a) => console.log(...a);
 
 function applyMachineType(mt) {
@@ -1053,6 +1250,19 @@ function writeReg(name, value) {
     fail(`registre inconnu : ${name}`);
 }
 
+function compareCondition(v, op, target) {
+    switch (op || '=') {
+        case '=': return v === target;
+        case '!=': return v !== target;
+        case '<': return v < target;
+        case '<=': return v <= target;
+        case '>': return v > target;
+        case '>=': return v >= target;
+        case '&': return (v & target) !== 0;
+        default: return v === target;
+    }
+}
+
 function bpMatch(bp, pc) {
     switch (bp.kind) {
         case 'pc': return pc === bp.value;
@@ -1060,7 +1270,7 @@ function bpMatch(bp, pc) {
         case 'reg': {
             const v = readReg(bp.reg);
             if (v === undefined) fail(`registre inconnu : ${bp.reg}`);
-            return v === bp.value;
+            return compareCondition(v, bp.op, bp.value);
         }
         case 'mem': {
             for (let a = bp.lo; a <= bp.hi; a++) if (read8(a) === bp.value) return true;
@@ -1070,54 +1280,133 @@ function bpMatch(bp, pc) {
     return false;
 }
 
+function disasmData(addr, count) {
+    return Z80Disassembler.desassembler((a) => read8(a), addr, count).map((l) => ({
+        address: l.adresse,
+        addressHex: hex(l.adresse),
+        symbol: symbolFor(l.adresse) || null,
+        bytes: l.octets.trim(),
+        text: l.texte,
+    }));
+}
+
+function historyData(asked) {
+    const remplis = CPU_Z80.historiqueRemplis;
+    const start = Math.max(0, remplis - asked);
+    const entries = [];
+    for (let i = start; i < remplis; i++) {
+        const addr = CPU_Z80.adresseExecutee(i);
+        const ins = Z80Disassembler.decoderUne((a) => read8(a), addr);
+        entries.push({
+            address: addr,
+            addressHex: hex(addr),
+            symbol: symbolFor(addr) || null,
+            bytes: Array.from(ins.octets),
+            bytesHex: ins.octets.map((b) => hex(b, 2)).join(' '),
+            text: ins.texte,
+        });
+    }
+    return entries;
+}
+
 function nextPowerOfTwo(n) {
     let p = 2;
     while (p < n) p *= 2;
     return p;
 }
 
-function printHistory(asked, size) {
-    const remplis = CPU_Z80.historiqueRemplis;
-    const start = Math.max(0, remplis - asked);
-    out(`[historique] ${remplis - start} dernière(s) instruction(s) exécutée(s) :`);
-    for (let i = start; i < remplis; i++) {
-        const addr = CPU_Z80.adresseExecutee(i);
-        const ins = Z80Disassembler.decoderUne((a) => read8(a), addr);
-        out(`  ${hex(addr)} : ${ins.octets.map((b) => hex(b, 2)).join(' ').padEnd(11)} ${ins.texte}`);
+function printHistory(asked) {
+    const entries = historyData(asked);
+    out(`[historique] ${entries.length} dernière(s) instruction(s) exécutée(s) :`);
+    for (const e of entries) {
+        out(`  ${fmtAddr(e.address)} : ${e.bytesHex.padEnd(11)} ${e.text}`);
     }
 }
 
 function executeRun(action) {
     const bps = [...(action.bps || []), ...(action.includeSaved ? savedBps : [])];
     const trace = action.trace;
+    const traceIo = action.traceIo;
     const historyN = action.historyN || 0;
     const useTrace = !!trace;
-    const useHistory = historyN > 0 && !useTrace;
-    if (historyN > 0 && useTrace) {
-        console.error('[cpc-pilote] --history ignoré : --trace utilise le même crochet interne.');
-    }
-
+    const useHistory = historyN > 0;
     if (useHistory) CPU_Z80.activerHistorique(nextPowerOfTwo(historyN));
 
-    let traceLines = [];
+    const memWatchBps = bps.filter((bp) => bp.kind === 'read' || bp.kind === 'write');
+    const ioBps = bps.filter((bp) => bp.kind === 'in' || bp.kind === 'out');
+    const needIoHook = ioBps.length > 0 || !!traceIo;
+    const needTraceHook = useTrace || memWatchBps.length > 0 || needIoHook;
+
+    let tracePc = CPU_Z80.regPC;
+    let pendingEvent = null;
     let traceCount = 0;
-    let tracePc = 0;
-    if (useTrace) {
-        const { lo, hi, max } = trace;
+    let traceEntries = [];
+    let traceIoCount = 0;
+    let traceIoEntries = [];
+
+    if (needTraceHook) {
         CPU_Z80.brancherTrace({
             m1(pc) { tracePc = pc; },
             read(addr, val) {
-                if (addr < lo || addr > hi) return;
-                traceCount++;
-                if (traceLines.length < max) traceLines.push(`${hex(tracePc)} L ${hex(addr)} => ${hex(val, 2)}`);
+                if (useTrace && addr >= trace.lo && addr <= trace.hi) {
+                    traceCount++;
+                    if (traceEntries.length < trace.max) traceEntries.push({ pc: tracePc, kind: 'L', addr, value: val });
+                }
+                for (const bp of memWatchBps) {
+                    if (bp.kind !== 'read' || addr < bp.lo || addr > bp.hi) continue;
+                    if (bp.value !== null && bp.value !== val) continue;
+                    if (!pendingEvent) pendingEvent = { bp, kind: 'read', addr, value: val, pc: tracePc };
+                    break;
+                }
             },
-            write(addr, val) {
-                if (addr < lo || addr > hi) return;
-                traceCount++;
-                if (traceLines.length < max) traceLines.push(`${hex(tracePc)} W ${hex(addr)} <= ${hex(val, 2)}`);
+            write(addr, val, old) {
+                if (useTrace && addr >= trace.lo && addr <= trace.hi) {
+                    traceCount++;
+                    if (traceEntries.length < trace.max) traceEntries.push({ pc: tracePc, kind: 'W', addr, value: val });
+                }
+                for (const bp of memWatchBps) {
+                    if (bp.kind !== 'write' || addr < bp.lo || addr > bp.hi) continue;
+                    if (bp.value !== null && bp.value !== val) continue;
+                    if (!pendingEvent) pendingEvent = { bp, kind: 'write', addr, value: val, old: old === undefined ? null : old, pc: tracePc };
+                    break;
+                }
             },
         });
     }
+
+    const origReadIO = CPU_Z80._readIO;
+    const origTriggerIO = IO_Manager.triggerIO;
+    if (needIoHook) {
+        const handleIo = (kind, port, value, pc) => {
+            if (traceIo && (traceIo.port === null || port === traceIo.port)) {
+                traceIoCount++;
+                if (traceIoEntries.length < traceIo.max) traceIoEntries.push({ pc, dir: kind === 'out' ? 'OUT' : 'IN', port, value });
+            }
+            for (const bp of ioBps) {
+                if (bp.kind !== kind || port !== bp.port) continue;
+                if (bp.value !== null && bp.value !== value) continue;
+                if (!pendingEvent) pendingEvent = { bp, kind, port, value, pc, addr: port };
+                break;
+            }
+        };
+        CPU_Z80._readIO = (addr) => {
+            const v = origReadIO(addr);
+            handleIo('in', addr & 0xFFFF, v & 0xFF, tracePc);
+            return v;
+        };
+        IO_Manager.triggerIO = function (addr, data, skipCrtc) {
+            handleIo('out', addr & 0xFFFF, data & 0xFF, tracePc);
+            return origTriggerIO.call(IO_Manager, addr, data, skipCrtc);
+        };
+    }
+
+    const cleanupHooks = () => {
+        if (needTraceHook) CPU_Z80.detacherTrace();
+        if (needIoHook) {
+            CPU_Z80._readIO = origReadIO;
+            IO_Manager.triggerIO = origTriggerIO;
+        }
+    };
 
     const isTicks = action.ticks !== undefined;
     const maxSeconds = action.useTimeout ? runTimeout : action.maxSeconds;
@@ -1128,7 +1417,13 @@ function executeRun(action) {
     let skipPcPending = skipPc >= 0;
     if (action.skipOne) CPU_Z80.exec();
     let hit = null;
+    let hitEvent = null;
     for (;;) {
+        if (pendingEvent) {
+            hit = pendingEvent.bp;
+            hitEvent = pendingEvent;
+            break;
+        }
         const pc = CPU_Z80.regPC;
         const skipHere = skipPcPending && pc === skipPc;
         if (skipPcPending && !skipHere) skipPcPending = false;
@@ -1136,9 +1431,10 @@ function executeRun(action) {
             for (let i = 0; i < bps.length; i++) {
                 const bp = bps[i];
                 if (bp.kind === 'reg' && readReg(bp.reg) === undefined) {
-                    if (useTrace) CPU_Z80.detacherTrace();
+                    cleanupHooks();
                     fail(`registre inconnu : ${bp.reg}`);
                 }
+                if (bp.kind === 'read' || bp.kind === 'write' || bp.kind === 'in' || bp.kind === 'out') continue;
                 if (bpMatch(bp, pc)) { hit = bp; break; }
             }
         }
@@ -1147,33 +1443,119 @@ function executeRun(action) {
         CPU_Z80.exec();
     }
 
-    if (useTrace) CPU_Z80.detacherTrace();
+    cleanupHooks();
 
     const t = Emulator_Core.tStates;
-    if (hit) {
-        out(`[bp] ${hit.label} atteint : PC=${hex(CPU_Z80.regPC)} T=${t} (${(t / TICKS_PER_SECOND).toFixed(2)} s)`);
-    } else if (isTicks) {
-        log(`[ticks] ${action.ticks} T-states → PC=${hex(CPU_Z80.regPC)} T=${t}`);
-    } else if (bps.length > 0) {
-        out(`[bp] aucun point d'arrêt atteint après ${maxSeconds} s (PC=${hex(CPU_Z80.regPC)} T=${t})`);
+    const pcNow = CPU_Z80.regPC;
+    const timedOut = !hit && !isTicks;
+    const missedBreakpoint = !hit && !isTicks && bps.length > 0;
+    if (hit) breakpointMissed = false;
+    else if (missedBreakpoint) breakpointMissed = true;
+
+    const describeEvent = (ev) => {
+        if (!ev) return '';
+        if (ev.kind === 'write') {
+            return `W ${fmtAddr(ev.addr)} : ${ev.old === null ? '??' : hex(ev.old, 2)} -> ${hex(ev.value, 2)}`;
+        }
+        if (ev.kind === 'read') return `R ${fmtAddr(ev.addr)} => ${hex(ev.value, 2)}`;
+        if (ev.kind === 'out') return `OUT ${hex(ev.port)} <= ${hex(ev.value, 2)}`;
+        if (ev.kind === 'in') return `IN ${hex(ev.port)} => ${hex(ev.value, 2)}`;
+        return '';
+    };
+
+    let historyEntries = null;
+    if (useHistory) historyEntries = historyData(historyN);
+
+    if (jsonMode) {
+        const reason = hit ? 'breakpoint' : isTicks ? 'ticks' : (bps.length > 0 ? 'timeout' : (action.label === 'wait' ? 'wait' : 'timeout'));
+        const result = {
+            type: 'run',
+            label: action.label,
+            hit: !!hit,
+            reason,
+            missed: missedBreakpoint,
+            timedOut: !hit && !isTicks,
+            pc: pcNow,
+            pcHex: hex(pcNow),
+            pcSymbol: symbolFor(pcNow) || null,
+            tStates: t,
+            seconds: Number((t / TICKS_PER_SECOND).toFixed(6)),
+            breakpoint: hit ? hit.label : null,
+            breakpointKind: hit ? hit.kind : null,
+            event: hitEvent ? {
+                kind: hitEvent.kind,
+                pc: hitEvent.pc,
+                pcHex: hex(hitEvent.pc),
+                pcSymbol: symbolFor(hitEvent.pc) || null,
+                ...(hitEvent.addr !== undefined ? { address: hitEvent.addr, addressHex: hex(hitEvent.addr), addressSymbol: symbolFor(hitEvent.addr) || null } : {}),
+                ...(hitEvent.port !== undefined ? { port: hitEvent.port, portHex: hex(hitEvent.port) } : {}),
+                ...(hitEvent.old !== undefined ? { oldValue: hitEvent.old } : {}),
+                value: hitEvent.value,
+                valueHex: hex(hitEvent.value, 2),
+            } : null,
+        };
+        if (useHistory) result.history = historyEntries;
+        if (useTrace) {
+            result.trace = {
+                lo: trace.lo, hi: trace.hi,
+                count: traceCount,
+                truncated: traceCount > traceEntries.length,
+                entries: traceEntries.map((e) => ({
+                    pc: e.pc, pcHex: hex(e.pc), pcSymbol: symbolFor(e.pc) || null,
+                    kind: e.kind, address: e.addr, addressHex: hex(e.addr),
+                    value: e.value, valueHex: hex(e.value, 2),
+                })),
+            };
+        }
+        if (traceIo) {
+            result.traceIo = {
+                port: traceIo.port,
+                count: traceIoCount,
+                truncated: traceIoCount > traceIoEntries.length,
+                entries: traceIoEntries,
+            };
+        }
+        out(JSON.stringify(result));
     } else {
-        log(`[${action.label}] ${maxSeconds} s → PC=${hex(CPU_Z80.regPC)} T=${t}`);
-    }
-
-    if (useHistory) {
-        printHistory(historyN, nextPowerOfTwo(historyN));
-        CPU_Z80.desactiverHistorique();
-    }
-
-    if (useTrace) {
-        if (traceCount === 0) {
-            out(`[trace] aucun accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
+        if (hit) {
+            const evText = describeEvent(hitEvent);
+            out(`[bp] ${hit.label} atteint : PC=${fmtAddr(pcNow)} T=${t} (${(t / TICKS_PER_SECOND).toFixed(2)} s)${evText ? ' — ' + evText : ''}`);
+        } else if (isTicks) {
+            log(`[ticks] ${action.ticks} T-states → PC=${hex(pcNow)} T=${t}`);
+        } else if (bps.length > 0) {
+            out(`[bp] aucun point d'arrêt atteint après ${maxSeconds} s (PC=${hex(pcNow)} T=${t})`);
         } else {
-            out(`[trace] ${traceCount} accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
-            for (const l of traceLines) out(`  ${l}`);
-            if (traceCount > traceLines.length) out(`  … ${traceCount - traceLines.length} accès non affichés`);
+            log(`[${action.label}] ${maxSeconds} s → PC=${hex(pcNow)} T=${t}`);
+        }
+
+        if (useHistory) printHistory(historyN);
+
+        if (useTrace) {
+            if (traceCount === 0) {
+                out(`[trace] aucun accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
+            } else {
+                out(`[trace] ${traceCount} accès dans ${hex(trace.lo)}-${hex(trace.hi)}`);
+                for (const e of traceEntries) {
+                    out(`  ${hex(e.pc)} ${e.kind} ${hex(e.addr)} ${e.kind === 'L' ? '=>' : '<='} ${hex(e.value, 2)}`);
+                }
+                if (traceCount > traceEntries.length) out(`  … ${traceCount - traceEntries.length} accès non affichés`);
+            }
+        }
+        if (traceIo) {
+            const scope = traceIo.port === null ? 'tous les ports' : `port ${hex(traceIo.port)}`;
+            if (traceIoCount === 0) {
+                out(`[trace-io] aucun accès E/S (${scope})`);
+            } else {
+                out(`[trace-io] ${traceIoCount} accès E/S (${scope})`);
+                for (const e of traceIoEntries) {
+                    out(`  ${hex(e.pc)} ${e.dir.padEnd(3)} ${hex(e.port)} ${e.dir === 'OUT' ? '<=' : '=>'} ${hex(e.value, 2)}`);
+                }
+                if (traceIoCount > traceIoEntries.length) out(`  … ${traceIoCount - traceIoEntries.length} accès non affichés`);
+            }
         }
     }
+
+    if (useHistory) CPU_Z80.desactiverHistorique();
     return hit;
 }
 
@@ -1237,7 +1619,55 @@ function keyTap(name, holdMs) {
 //  Dump de l'état
 // ---------------------------------------------------------------------------
 
+function dumpData() {
+    const z = CPU_Z80.getState();
+    const t = Emulator_Core.tStates;
+    const ici = Z80Disassembler.decoderUne((a) => read8(a), z.PC);
+    const sp = z.SP;
+    const stackBytes = [0, 1, 2, 3].map((i) => read8(sp + i));
+    const pressed = [];
+    if (typeof CPC_INPUT !== 'undefined') {
+        Array.from(CPC_INPUT.keyboard.matrix).forEach((row, line) => {
+            if (row !== 0xFF) pressed.push({ line, row, rowHex: hex(row, 2) });
+        });
+    }
+    const sprites = PriManager.id.map((s, i) => {
+        const sx = s.magX === 1 ? 1 : s.magX === 2 ? 2 : s.magX === 3 ? 4 : 0;
+        const sy = s.magY === 1 ? 1 : s.magY === 2 ? 2 : s.magY === 3 ? 4 : 0;
+        return { index: i, active: s.magX !== 0 && s.magY !== 0, x: s.x, y: s.y, magX: s.magX, magY: s.magY, width: 16 * sx, height: 16 * sy };
+    });
+    return {
+        type: 'dump',
+        tStates: t,
+        seconds: Number((t / TICKS_PER_SECOND).toFixed(6)),
+        cpu: z,
+        pcSymbol: symbolFor(z.PC) || null,
+        instruction: { bytes: Array.from(ici.octets), bytesHex: ici.octets.map((b) => hex(b, 2)).join(' '), text: ici.texte },
+        stack: { bytes: stackBytes, top: read8(sp) | (read8(sp + 1) << 8) },
+        crtc: {
+            registers: Array.from(CRTC_Manager.registers),
+            startAddress: CRTC_Manager.startAddress,
+            vcc: CRTC_Manager.vcc,
+            vlc: CRTC_Manager.vlc_crtc,
+            hcc: CRTC_Manager.hcc_counter,
+        },
+        gateArray: {
+            mode: Video_Hardware.renderMode,
+            pen: Palette_Colors.selectedPen,
+            romConfig: ROM_Manager.configRegister,
+            banking: Memory_Manager.bankingRegister,
+            banks: Array.from(Memory_Manager.Bank).map((b) => b / 16384),
+            frame: Video_Hardware.frameCounter,
+        },
+        palette: Array.from(Palette_Colors.hwColorIndex.slice(0, 17)),
+        psg: Array.from(PSG_Sound_AY38910.Regs_Main),
+        keys: pressed,
+        sprites,
+    };
+}
+
 function dumpState() {
+    if (jsonMode) { out(JSON.stringify(dumpData())); return; }
     const z = CPU_Z80.getState();
     const t = Emulator_Core.tStates;
     out('==== ÉTAT ====');
@@ -1276,6 +1706,10 @@ function dumpState() {
 
 function printRegs() {
     const z = CPU_Z80.getState();
+    if (jsonMode) {
+        out(JSON.stringify({ type: 'regs', ...z, pcSymbol: symbolFor(z.PC) || null }));
+        return;
+    }
     out(`A=${hex(z.A, 2)} F=${hex(z.F, 2)} B=${hex(z.B, 2)} C=${hex(z.C, 2)} D=${hex(z.D, 2)} E=${hex(z.E, 2)} H=${hex(z.H, 2)} L=${hex(z.L, 2)}`);
     out(`AF=${hex(z.AF)} BC=${hex(z.BC)} DE=${hex(z.DE)} HL=${hex(z.HL)} IX=${hex(z.IX)} IY=${hex(z.IY)} SP=${hex(z.SP)} PC=${hex(z.PC)}`);
     out(`AF'=${hex(z.AF_alt)} BC'=${hex(z.BC_alt)} DE'=${hex(z.DE_alt)} HL'=${hex(z.HL_alt)} I=${hex(z.I, 2)} R=${hex(z.R, 2)} IM=${z.IM} IFF1=${z.iff1} IFF2=${z.iff2} WZ=${hex(z.WZ)} HALT=${z.halted}`);
@@ -1296,6 +1730,55 @@ function printHexDump(addr, count, reader, base = 16) {
     }
 }
 
+function readAmsdosHeader(buf) {
+    if (buf.length < 128) return null;
+    if (buf[0] !== 0 || (buf[18] !== 0 && buf[18] !== 2)) return null;
+    let sum = 0;
+    for (let i = 0; i < 67; i++) sum = (sum + buf[i]) & 0xFFFF;
+    if ((buf[67] | (buf[68] << 8)) !== sum) return null;
+    return {
+        type: buf[18],
+        load: buf[21] | (buf[22] << 8),
+        length: buf[64] | (buf[65] << 8) | (buf[66] << 16),
+        exec: buf[26] | (buf[27] << 8),
+    };
+}
+
+function doLoadBin(action) {
+    const full = path.resolve(process.cwd(), action.file);
+    if (!fs.existsSync(full)) fail(`--load-bin : fichier introuvable : ${full}`);
+    const buf = fs.readFileSync(full);
+    const useHeader = action.useHeader || action.addrSpec === null;
+    let addr;
+    let offset = 0;
+    let length = buf.length;
+    if (action.addrSpec !== null) addr = addrNum(action.addrSpec, 'adresse de chargement');
+    if (useHeader) {
+        const h = readAmsdosHeader(buf);
+        if (!h) fail(`--load-bin : ${action.file} n'a pas d'en-tête AMSDOS valide (précisez ADRESSE)`);
+        offset = 128;
+        if (action.addrSpec === null) addr = h.load;
+        length = h.length > 0 && h.length <= buf.length - 128 ? h.length : buf.length - 128;
+    }
+    if (length <= 0) fail('--load-bin : fichier binaire vide');
+    if (addr + length > 0x10000) fail(`--load-bin : la plage ${hex(addr)}+${length} dépasse 64 Ko`);
+    for (let i = 0; i < length; i++) ROM_Manager.writeMemory(addr + i, buf[offset + i]);
+    let pc = null;
+    if (action.pcSpec !== null) {
+        pc = addrNum(action.pcSpec, "adresse d'exécution");
+        CPU_Z80.regPC = pc;
+    }
+    const info = {
+        type: 'loadBin', file: action.file, address: addr, length,
+        endAddress: addr + length - 1, headerUsed: useHeader, pc,
+    };
+    if (jsonMode) out(JSON.stringify(info));
+    else {
+        log(`[load-bin] ${action.file} : ${length} octet(s) → ${hex(addr)}-${hex(addr + length - 1)}`
+            + `${useHeader ? ' (en-tête AMSDOS)' : ''}${pc !== null ? ` · PC=${fmtAddr(pc)}` : ''}`);
+    }
+}
+
 function doPoke(lo, hi, values, fill, writer, what) {
     if (fill) {
         for (let a = lo; a <= hi; a++) writer(a, values[0]);
@@ -1313,14 +1796,21 @@ function printAsicRam(addr, count) {
     printHexDump(addr, count, (o) => ASIC_Manager.read(o));
 }
 
-function listSprites() {
-    out('[sprites] 16 sprites ASIC :');
-    for (let i = 0; i < PriManager.id.length; i++) {
-        const s = PriManager.id[i];
+function spritesData() {
+    return PriManager.id.map((s, i) => {
         const actif = s.magX !== 0 && s.magY !== 0;
         const sx = s.magX === 1 ? 1 : s.magX === 2 ? 2 : s.magX === 3 ? 4 : 0;
         const sy = s.magY === 1 ? 1 : s.magY === 2 ? 2 : s.magY === 3 ? 4 : 0;
-        out(`  #${String(i).padStart(2)} ${actif ? 'actif  ' : 'inactif'} x=${hex(s.x)} y=${hex(s.y)} magX=${s.magX} magY=${s.magY} taille=${16 * sx}x${16 * sy}`);
+        return { index: i, active: actif, x: s.x, y: s.y, magX: s.magX, magY: s.magY, width: 16 * sx, height: 16 * sy };
+    });
+}
+
+function listSprites() {
+    const rows = spritesData();
+    if (jsonMode) { out(JSON.stringify({ type: 'spriteList', sprites: rows })); return; }
+    out('[sprites] 16 sprites ASIC :');
+    for (const s of rows) {
+        out(`  #${String(s.index).padStart(2)} ${s.active ? 'actif  ' : 'inactif'} x=${hex(s.x)} y=${hex(s.y)} magX=${s.magX} magY=${s.magY} taille=${s.width}x${s.height}`);
     }
 }
 
@@ -1573,8 +2063,16 @@ function driveForLetter(letter) {
 
 function doDskList(letter) {
     const drive = driveForLetter(letter);
-    if (!drive.diskImage || !drive.MediaIn) { out(`[dsk-list] lecteur ${letter} : aucune disquette`); return; }
-    const files = listDiskFiles(drive.diskImage);
+    if (!drive.diskImage || !drive.MediaIn) {
+        if (jsonMode) out(JSON.stringify({ type: 'dskList', drive: letter, mounted: false, files: [] }));
+        else out(`[dsk-list] lecteur ${letter} : aucune disquette`);
+        return;
+    }
+    const files = listDiskFiles(drive.diskImage).map((f) => ({ name: f.name, size: f.size, extents: f.extents }));
+    if (jsonMode) {
+        out(JSON.stringify({ type: 'dskList', drive: letter, mounted: true, file: drive.fileName || null, files }));
+        return;
+    }
     out(`[dsk-list] lecteur ${letter} (${drive.fileName}) : ${files.length} fichier(s)`);
     for (const f of files) out(`  ${f.name.padEnd(12)} ${String(f.size).padStart(6)} octets`);
 }
@@ -1920,7 +2418,12 @@ function saveAudio(file, seconds) {
 
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     fs.writeFileSync(file, wav);
-    out(`[audio] ${file} — ${frames} trames, ${(frames / SR).toFixed(2)} s à ${SR} Hz, crête ${(20 * Math.log10(peak || 1e-9)).toFixed(1)} dBFS`);
+    const peakDb = Number((20 * Math.log10(peak || 1e-9)).toFixed(2));
+    if (jsonMode) {
+        out(JSON.stringify({ type: 'audio', file, frames, seconds: Number((frames / SR).toFixed(4)), sampleRate: SR, peakDb }));
+    } else {
+        out(`[audio] ${file} — ${frames} trames, ${(frames / SR).toFixed(2)} s à ${SR} Hz, crête ${peakDb.toFixed(1)} dBFS`);
+    }
 }
 
 function saveYm(file, seconds) {
@@ -1948,7 +2451,11 @@ function saveYm(file, seconds) {
     const outBuf = Buffer.concat([head, meta, Buffer.from(regs), end]);
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     fs.writeFileSync(file, outBuf);
-    out(`[ym] ${file} — ${frames} trames à 50 Hz (${(frames / 50).toFixed(2)} s), YM5, horloge 1 MHz`);
+    if (jsonMode) {
+        out(JSON.stringify({ type: 'ym', file, frames, seconds: Number((frames / 50).toFixed(4)), clockHz: 1000000 }));
+    } else {
+        out(`[ym] ${file} — ${frames} trames à 50 Hz (${(frames / 50).toFixed(2)} s), YM5, horloge 1 MHz`);
+    }
 }
 
 function saveSna(file) {
@@ -2353,13 +2860,20 @@ for (const action of actions) {
             doDskPut(action.drive, action.name, action.addr, action.length, action.header);
             break;
 
+        case 'loadBin':
+            doLoadBin(action);
+            break;
+
         case 'bpAdd':
             savedBps.push(action.bp);
-            log(`[bp] ajouté #${savedBps.length - 1} : ${action.bp.label}`);
+            if (jsonMode) out(JSON.stringify({ type: 'bpAdd', index: savedBps.length - 1, breakpoint: action.bp }));
+            else log(`[bp] ajouté #${savedBps.length - 1} : ${action.bp.label}`);
             break;
 
         case 'bpList':
-            if (savedBps.length === 0) out('[bp] aucun point d\'arrêt permanent');
+            if (jsonMode) {
+                out(JSON.stringify({ type: 'bpList', breakpoints: savedBps.map((bp, i) => ({ index: i, ...bp })) }));
+            } else if (savedBps.length === 0) out('[bp] aucun point d\'arrêt permanent');
             else {
                 out(`[bp] ${savedBps.length} point(s) d'arrêt permanent(s) :`);
                 savedBps.forEach((bp, i) => out(`  #${i} ${bp.label}`));
@@ -2373,13 +2887,15 @@ for (const action of actions) {
                 savedBps.splice(idx, 1);
                 removed++;
             }
-            log(`[bp] ${removed} point(s) d'arrêt supprimé(s)`);
+            if (jsonMode) out(JSON.stringify({ type: 'bpDel', removed, remaining: savedBps.length }));
+            else log(`[bp] ${removed} point(s) d'arrêt supprimé(s)`);
             break;
         }
 
         case 'bpClear':
             savedBps = [];
-            log('[bp] tous les points d\'arrêt permanents supprimés');
+            if (jsonMode) out(JSON.stringify({ type: 'bpClear', remaining: 0 }));
+            else log('[bp] tous les points d\'arrêt permanents supprimés');
             break;
 
         case 'jmp': {
@@ -2403,8 +2919,19 @@ for (const action of actions) {
 
         case 'peek': {
             if (action.addr + action.count > 0x10000) fail(`--peek : la plage dépasse 64 Ko (${hex(action.addr)}:${action.count})`);
-            out(`[peek] ${hex(action.addr)}:${action.count} octet(s)`);
-            printHexDump(action.addr, action.count, read8);
+            if (jsonMode) {
+                const bytes = [];
+                for (let i = 0; i < action.count; i++) bytes.push(read8(action.addr + i));
+                out(JSON.stringify({
+                    type: 'peek', address: action.addr, addressHex: hex(action.addr),
+                    addressSymbol: symbolFor(action.addr) || null,
+                    count: action.count, bytes,
+                    hex: bytes.map((b) => hex(b, 2)).join(' '),
+                }));
+            } else {
+                out(`[peek] ${hex(action.addr)}:${action.count} octet(s)`);
+                printHexDump(action.addr, action.count, read8);
+            }
             break;
         }
 
@@ -2485,8 +3012,13 @@ for (const action of actions) {
 
         case 'disasm': {
             const addr = action.addr === null ? CPU_Z80.regPC : action.addr;
-            for (const l of Z80Disassembler.desassembler((a) => read8(a), addr, action.count)) {
-                out(`  ${hex(l.adresse)} : ${l.octets.padEnd(11)} ${l.texte}`);
+            const rows = disasmData(addr, action.count);
+            if (jsonMode) {
+                out(JSON.stringify({ type: 'disasm', address: addr, addressHex: hex(addr), instructions: rows }));
+            } else {
+                for (const l of rows) {
+                    out(`  ${fmtAddr(l.address)} : ${l.bytes.padEnd(11)} ${l.text}`);
+                }
             }
             break;
         }
@@ -2543,3 +3075,5 @@ if (stateFilePath && !fileOpts.noSave) {
     const t = Emulator_Core.tStates;
     log(`[cpc] état enregistré : ${fileOpts.path} — ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`);
 }
+
+if (breakpointMissed) process.exitCode = 2;

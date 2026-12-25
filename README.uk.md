@@ -313,6 +313,13 @@ Development and debugging tools: breakpoints (PC, register, opcode, memory), sin
 disassembly, memory read/write, access tracing, instruction history, registers, snapshots and
 sprite/sound extraction.
 
+Recent options for assisted development: `--load-bin FILE[,ADDR][:EXEC][:H]` loads a host
+binary into RAM (address or label), `--sym FILE` loads `LABEL = HEX` symbols usable as
+addresses everywhere, `--bp-w` / `--bp-r` are memory watchpoints and `--bp-out` /
+`--bp-in` are I/O port breakpoints (`--trace-io` traces I/O accesses). `--json` emits
+structured output (one JSON line per action) and the exit code is `2` when a `--run` with a
+breakpoint reaches `--timeout` without hitting it.
+
 The driver **is not an interactive program**: each run executes the options in the order they
 are written, then stops and returns to the shell. `--run` is not required to start: it only
 asks to run until the next breakpoint or `--timeout` (30 emulated seconds by default). Without

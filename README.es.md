@@ -315,6 +315,14 @@ Herramientas de desarrollo y depuración: puntos de ruptura (PC, registro, opcod
 paso a paso, desensamblado, lectura/escritura de memoria, traza de accesos, historial de
 instrucciones, registros, snapshots y extracción de sprites/sonido.
 
+Opciones recientes para el desarrollo asistido: `--load-bin ARCHIVO[,DIR][:EXEC][:H]` carga
+un binario del host en RAM (dirección o etiqueta), `--sym ARCHIVO` carga símbolos
+`LABEL = HEX` utilizables como direcciones en todas partes, `--bp-w` / `--bp-r` son
+watchpoints de memoria y `--bp-out` / `--bp-in` puntos de ruptura en puertos E/S
+(`--trace-io` traza los accesos E/S). `--json` emite salida estructurada (una línea JSON
+por acción) y el código de salida es `2` cuando un `--run` con punto de ruptura alcanza
+`--timeout` sin activarlo.
+
 El piloto **no es un programa interactivo**: cada ejecución aplica las opciones en el orden
 en que están escritas y después termina y devuelve el control a la consola. `--run` no es
 obligatorio para arrancar: solo pide ejecutar hasta el siguiente punto de ruptura o hasta
