@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * cpc-pilote.mjs — pilote en ligne de commande du moteur JS-CPC, sans interface.
+ * cpc-pilote.mjs — pilote en ligne de commande du moteur JS-CPC, sans interface
+ * par défaut, ou avec la Console CPC locale en mode interface (--interface canvas|webgpu).
  *
  * Un seul fichier, à placer à la racine du moteur (à côté de js/, ROM/ et DSK/).
  * Toutes les actions sont données en options et s'exécutent dans l'ordre écrit :
@@ -28,6 +29,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -116,6 +119,15 @@ MACHINE (options globales, prises en compte à la création)
   --no-joystick           désactive le joystick ; flèches = touches CPC (Ctrl/Alt = tir)
   --quiet                 masque les lignes de progression (les résultats demandés restent)
 
+INTERFACE WEB LOCALE (CANVAS / WEBGPU)
+  --interface [MODE]      lance un serveur HTTP local et ouvre la Console CPC dans le navigateur.
+                          MODE : canvas (Canvas 2D forcé), webgpu (WebGPU) ou auto (défaut :
+                          WebGPU si le navigateur le permet, sinon Canvas 2D). Alias --ui.
+                          Mode autonome : ne se combine ni avec --cpc ni avec des actions ;
+                          s'arrête avec Ctrl+C.
+  --port N                port TCP local du serveur d'interface (défaut 8777)
+  --no-open               n'ouvre pas le navigateur (affiche seulement l'URL à ouvrir)
+
 TEMPS ÉMULÉ ET EXÉCUTION
   --wait SECONDES         avance de SECONDES secondes émulées, de façon déterministe ; les
                           saisies --type/--key en cours sont tapées pendant ce temps
@@ -142,6 +154,18 @@ CLAVIER ET JOYSTICK
   Noms de touches : noms KeyboardEvent.code (KeyA, Digit1, Enter, F1, Numpad8…) ou alias
   UP, DOWN, LEFT, RIGHT, SPACE, ENTER, ESC, TAB, BACKSPACE, DEL, COPY, FIRE1 (Ctrl),
   FIRE2 (Alt), SHIFT ; ou position brute de la matrice LINE:BIT (ex. 9:4).
+
+REPLAY CLAVIER (format js-cpc-replay de l'interface)
+  --replay FICHIER        charge un replay clavier JSON puis le rejoue immédiatement
+  --replay-load FICHIER   charge un replay sans le lancer
+  --replay-play           rejoue le replay chargé (restaure le snapshot de départ s'il existe)
+  --replay-stop           arrête l'enregistrement ou la relecture en cours
+  --replay-record         démarre l'enregistrement des transitions clavier/joystick
+  --replay-save FICHIER   arrête l'enregistrement et l'écrit en JSON
+  --replay-info           affiche l'état du replay courant (état, durée, événements)
+  Les actions --wait, --run, --ticks, --frames et --step injectent les événements aux
+  T-states enregistrés. Un replay issu de l'interface contient son snapshot de départ :
+  --replay/--replay-play le restaure avant la relecture.
 
 DÉBOGAGE ET INSPECTION
   --dump                  état complet : Z80 (registres alternés, I/R/IM/IFF), pile, CRTC,
@@ -231,7 +255,9 @@ SORTIE STRUCTURÉE (--json) ET CODES DE SORTIE
                           --peek-phys, --poke, --poke-phys, --asic-ram, --asic-poke,
                           --save-bin, --load-bin, --screen-hash, --screenshot, --sprites,
                           --save, --load, --dsk-new, --dsk-put, --dsk-list, --dsk-save,
-                          --audio, --ym, --bp-add/--bp-list/--bp-del/--bp-clear, --sprite-list.
+                          --audio, --ym, --bp-add/--bp-list/--bp-del/--bp-clear, --sprite-list,
+                          --replay/--replay-load/--replay-play/--replay-stop/--replay-record/
+                          --replay-save/--replay-info.
                           L'événement --run contient hit, reason, missed, pc, tStates, seconds,
                           deltaTStates, deltaSeconds, deltaInstructions, frameCounter,
                           framesElapsed, screen (CRC32 + vide), breakpoint, event (watchpoint
@@ -297,7 +323,16 @@ EXEMPLES
 
   # Snapshot : sauvegarder puis reprendre
   node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 8 --save etat.sna
-  node cpc-pilote.mjs --load etat.sna --history 16 --until-pc 4000 --dump`;
+  node cpc-pilote.mjs --load etat.sna --history 16 --until-pc 4000 --dump
+
+  # Interface web locale Canvas 2D ou WebGPU
+  node cpc-pilote.mjs --interface canvas --port 8777
+  node cpc-pilote.mjs --ui webgpu
+
+  # Replay clavier : enregistrer une séquence puis la rejouer
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --replay-record --type 'RUN"PHX.\\r' --wait 3 \\
+       --key Space:300 --replay-save partie.json
+  node cpc-pilote.mjs --replay partie.json --wait 8 --screenshot apres.png`;
 
 if (args.length === 0 || args.includes('--help') || args.includes('-h')
     || (args.length === 2 && args[0] === '--cpc' && args[1].toLowerCase() === 'help')) {
@@ -316,6 +351,93 @@ function fail(msg) {
 
 function hex(v, n = 4) {
     return (v >>> 0).toString(16).toUpperCase().padStart(n, '0');
+}
+
+// ---------------------------------------------------------------------------
+//  Mode interface locale (Console CPC servie par un petit serveur HTTP)
+// ---------------------------------------------------------------------------
+
+const INTERFACE_MIME = {
+    '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+    '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+    '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
+    '.xml': 'application/xml; charset=utf-8', '.svg': 'image/svg+xml',
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+    '.webp': 'image/webp', '.ico': 'image/x-icon', '.wasm': 'application/wasm',
+    '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
+    '.rom': 'application/octet-stream', '.dsk': 'application/octet-stream',
+    '.sna': 'application/octet-stream', '.cpr': 'application/octet-stream',
+    '.wav': 'audio/wav', '.zip': 'application/zip',
+};
+
+function openInBrowser(url) {
+    try {
+        let cmd, cmdArgs;
+        if (process.platform === 'win32') { cmd = 'cmd'; cmdArgs = ['/c', 'start', '', url]; }
+        else if (process.platform === 'darwin') { cmd = 'open'; cmdArgs = [url]; }
+        else { cmd = 'xdg-open'; cmdArgs = [url]; }
+        const child = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+        child.on('error', () => console.error(`[interface] navigateur non lancé ; ouvrez ${url}`));
+        child.unref();
+    } catch (e) {
+        console.error(`[interface] navigateur non lancé (${e.message}) ; ouvrez ${url}`);
+    }
+}
+
+async function startInterfaceServer(opts) {
+    const rootPrefix = ROOT.endsWith(path.sep) ? ROOT : ROOT + path.sep;
+    const server = http.createServer((req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            res.writeHead(405, { 'Allow': 'GET, HEAD' });
+            res.end('Method Not Allowed');
+            return;
+        }
+        let pathname;
+        try {
+            pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+        } catch (e) {
+            res.writeHead(400); res.end('Bad Request'); return;
+        }
+        if (pathname.includes('\0')) { res.writeHead(400); res.end('Bad Request'); return; }
+        if (pathname === '/') pathname = '/emulateur-amstrad-cpc.html';
+        const full = path.resolve(ROOT, '.' + pathname);
+        const rel = path.relative(ROOT, full);
+        if (rel.startsWith('..') || path.isAbsolute(rel)) {
+            res.writeHead(403); res.end('Forbidden'); return;
+        }
+        fs.stat(full, (err, st) => {
+            if (err || !st.isFile()) {
+                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Not Found'); return;
+            }
+            const type = INTERFACE_MIME[path.extname(full).toLowerCase()] || 'application/octet-stream';
+            res.writeHead(200, {
+                'Content-Type': type,
+                'Content-Length': st.size,
+                'Cache-Control': 'no-store',
+            });
+            if (req.method === 'HEAD') { res.end(); return; }
+            const stream = fs.createReadStream(full);
+            stream.on('error', () => res.destroy());
+            stream.pipe(res);
+        });
+    });
+    await new Promise((resolve, reject) => {
+        server.once('error', (err) => reject(new Error(err.code === 'EADDRINUSE'
+            ? `le port ${opts.port} est déjà utilisé (choisissez-en un autre avec --port)`
+            : err.message)));
+        server.listen(opts.port, '127.0.0.1', resolve);
+    });
+    const renderer = opts.mode === 'canvas2d' ? 'canvas' : opts.mode;
+    const query = opts.mode === 'auto' ? '' : `?renderer=${renderer}`;
+    const url = `http://127.0.0.1:${opts.port}/emulateur-amstrad-cpc.html${query}`;
+    const modeLabel = opts.mode === 'canvas2d' ? 'Canvas 2D forcé'
+        : opts.mode === 'webgpu' ? 'WebGPU forcé' : 'auto (WebGPU si disponible, sinon Canvas 2D)';
+    console.log(`[interface] serveur local : ${url}`);
+    console.log(`[interface] rendu : ${modeLabel} — Ctrl+C pour quitter`);
+    if (opts.open) openInBrowser(url);
+    else console.log('[interface] navigateur non ouvert (--no-open)');
 }
 
 /** Nombre hexadécimal (0x, $, & ou # facultatif, suffixe h accepté). */
@@ -614,6 +736,18 @@ const CRTC_ALIASES = {
 const CRTC_LABELS = {
     type0: 'type0/HD6845S', type1: 'type1/UM6845R', type2: 'type2/MC6845', type3: 'type3/ASIC CPC+',
 };
+const INTERFACE_MODES = {
+    auto: 'auto', canvas: 'canvas2d', canvas2d: 'canvas2d', '2d': 'canvas2d',
+    webgpu: 'webgpu', gpu: 'webgpu',
+};
+
+function parseInterfaceMode(raw) {
+    const v = String(raw).trim().toLowerCase();
+    if (!INTERFACE_MODES[v]) {
+        fail(`--interface : canvas, webgpu ou auto attendu (reçu « ${raw} »)`);
+    }
+    return INTERFACE_MODES[v];
+}
 
 function parseCrtcSpec(raw) {
     const v = String(raw).trim().toLowerCase();
@@ -634,6 +768,7 @@ function normalizeRamKB(v) {
 let runTimeout = 30;
 let jsonMode = false;
 let breakpointMissed = false;
+const interfaceOpts = { mode: null, port: 8777, open: true };
 const actions = [];
 const fileOpts = { path: null, forceNew: false, noSave: false };
 const explicitMachineOpts = new Set();
@@ -775,6 +910,20 @@ for (let i = 0; i < args.length; i++) {
         }
         case '--no-joystick': flag(); machineOpts.joystick = false; break;
         case '--quiet': flag(); machineOpts.quiet = true; break;
+        case '--interface':
+        case '--ui': {
+            let modeRaw = inline;
+            if (modeRaw === null && args[i + 1] && !args[i + 1].startsWith('--')) modeRaw = args[++i];
+            interfaceOpts.mode = parseInterfaceMode(modeRaw === null ? 'auto' : modeRaw);
+            break;
+        }
+        case '--port': {
+            const n = parseInt(val(), 10);
+            if (!Number.isInteger(n) || n < 1 || n > 65535) fail(`--port : port 1..65535 attendu (reçu « ${n} »)`);
+            interfaceOpts.port = n;
+            break;
+        }
+        case '--no-open': flag(); interfaceOpts.open = false; break;
         case '--json': flag(); jsonMode = true; break;
         case '--sym': val(); break; // déjà chargé par le pré-scan
         case '--load-bin': actions.push({ type: 'loadBin', ...parseLoadBinSpec(val()) }); break;
@@ -924,6 +1073,13 @@ for (let i = 0; i < args.length; i++) {
         }
         case '--keydown': actions.push({ type: 'keydown', name: val() }); break;
         case '--keyup':   actions.push({ type: 'keyup', name: val() }); break;
+        case '--replay': actions.push({ type: 'replayLoad', file: val(), autoplay: true }); break;
+        case '--replay-load': actions.push({ type: 'replayLoad', file: val(), autoplay: false }); break;
+        case '--replay-play': flag(); actions.push({ type: 'replayPlay' }); break;
+        case '--replay-stop': flag(); actions.push({ type: 'replayStop' }); break;
+        case '--replay-record': flag(); actions.push({ type: 'replayRecord' }); break;
+        case '--replay-save': actions.push({ type: 'replaySave', file: val() }); break;
+        case '--replay-info': flag(); actions.push({ type: 'replayInfo' }); break;
 
         // ---- registres et mémoire ------------------------------------------
         case '--regs': flag(); actions.push({ type: 'regs' }); break;
@@ -1086,6 +1242,25 @@ if (fileOpts.noSave && !fileOpts.path) fail('--no-save nécessite --cpc FICHIER'
 
 if (pendingBps.length > 0) {
     console.error('[cpc-pilote] attention : des points d\'arrêt ne sont suivis d\'aucun --run / --until-pc et seront ignorés.');
+}
+
+if (interfaceOpts.mode) {
+    if (fileOpts.path || fileOpts.forceNew || fileOpts.noSave) {
+        fail('--interface est un mode autonome : il ne se combine pas avec --cpc, --new ou --no-save');
+    }
+    if (actions.length > 0 || pendingBps.length > 0) {
+        fail('--interface est un mode autonome : retirez les actions (--dsk, --wait, points d\'arrêt…)')
+    }
+    if (explicitMachineOpts.size > 0) {
+        fail('--interface est un mode autonome : les options de machine ne s\'appliquent pas ici');
+    }
+    try {
+        await startInterfaceServer(interfaceOpts);
+    } catch (e) {
+        fail(`--interface : ${e.message}`);
+    }
+    // Le serveur garde la boucle d'événements active ; on n'exécute pas le scénario headless.
+    await new Promise(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,7 +1516,10 @@ function boot(config, opts = {}) {
 
 function runTicks(ticks) {
     const end = Emulator_Core.tStates + ticks;
-    while (Emulator_Core.tStates < end) CPU_Z80.exec();
+    while (Emulator_Core.tStates < end) {
+        replayTick();
+        CPU_Z80.exec();
+    }
 }
 
 function readReg(name) {
@@ -1601,6 +1779,7 @@ function executeRun(action) {
     const skipPc = action.skipOne ? CPU_Z80.regPC : -1;
     let skipPcPending = skipPc >= 0;
     if (action.skipOne) {
+        replayTick();
         CPU_Z80.exec();
         instructionCount++;
     }
@@ -1648,6 +1827,7 @@ function executeRun(action) {
         }
         if (hit) break;
         if (!isFrames && Emulator_Core.tStates >= limit) break;
+        replayTick();
         CPU_Z80.exec();
         instructionCount++;
     }
@@ -1835,6 +2015,90 @@ function keyTap(name, holdMs) {
     pressPositions(positions);
     runTicks(Math.max(1, Math.round(holdMs * 1000)));
     releasePositionsReverse(positions);
+}
+
+// ---------------------------------------------------------------------------
+//  Replay clavier (Input_Replay du moteur, format js-cpc-replay)
+// ---------------------------------------------------------------------------
+
+function replayApi() {
+    if (typeof Input_Replay === 'undefined' || !Input_Replay) {
+        fail('replay clavier indisponible : Input_Replay absent du moteur chargé');
+    }
+    return Input_Replay;
+}
+
+/** Crochet appelé avant chaque instruction, comme Emulator_Core. */
+function replayTick() {
+    if (typeof window !== 'undefined' && typeof window.JSCPC_REPLAY_TICK === 'function') {
+        window.JSCPC_REPLAY_TICK();
+    }
+}
+
+function replayInfoData() {
+    const R = replayApi();
+    return {
+        state: R.state,
+        recording: R.state === 'recording',
+        replaying: R.state === 'replaying',
+        events: R.events.length,
+        duration: R.duration,
+        durationSeconds: Number((R.duration / 1000000).toFixed(6)),
+        hasRecording: R.hasRecording,
+        hasSnapshot: !!R.snapshot,
+        startT: R.startT,
+    };
+}
+
+function startReplayPlayback() {
+    const R = replayApi();
+    if (!R.hasRecording) fail('aucun replay chargé ou enregistré à rejouer');
+    // En mode CLI, l'émulation n'est pas pilotée par la boucle navigateur :
+    // neutraliser resumeEmulator() pour éviter d'armer un setInterval moteur.
+    const origResume = Emulator_Core.resumeEmulator;
+    Emulator_Core.resumeEmulator = () => {};
+    let ok = false;
+    try {
+        ok = R.replay();
+    } finally {
+        Emulator_Core.resumeEmulator = origResume;
+    }
+    if (!ok) fail('replay impossible');
+    // Le snapshot de départ est un SNA v3 : remettre le modèle et le CRTC en phase
+    // comme le fait --load.
+    if (typeof Machine_Type !== 'undefined') {
+        applyMachineType(Machine_Type);
+        if (Machine_Type >= 4 && CRTC_Manager.P) {
+            CRTC_Manager.P(CRTC_Type3);
+            activeCrtcType = 'type3';
+        }
+    }
+}
+
+function replayLoadFile(file, autoplay) {
+    const full = path.resolve(process.cwd(), file);
+    if (!fs.existsSync(full)) fail(`--replay : fichier introuvable : ${full}`);
+    let data;
+    try {
+        data = JSON.parse(fs.readFileSync(full, 'utf8'));
+    } catch (e) {
+        fail(`--replay : JSON invalide (${full}) : ${e.message}`);
+    }
+    const R = replayApi();
+    if (!R.load(data)) fail(`--replay : format invalide (js-cpc-replay attendu) : ${full}`);
+    if (autoplay) startReplayPlayback();
+    return { file, ...replayInfoData(), playing: R.state === 'replaying' };
+}
+
+function replaySaveFile(file) {
+    const R = replayApi();
+    if (R.state === 'recording') R.stopRecording();
+    if (!R.hasRecording) fail('aucun enregistrement de replay à sauvegarder');
+    const data = R.serialize();
+    const full = path.resolve(process.cwd(), file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, JSON.stringify(data) + '\n', 'utf8');
+    return { file, ...replayInfoData(), savedEvents: data.events.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -3352,7 +3616,7 @@ for (const action of actions) {
             break;
 
         case 'step': {
-            for (let i = 0; i < action.count; i++) CPU_Z80.exec();
+            for (let i = 0; i < action.count; i++) { replayTick(); CPU_Z80.exec(); }
             const ins = Z80Disassembler.decoderUne((a) => read8(a), CPU_Z80.regPC);
             log(`[step] ${action.count} instruction(s) → PC=${hex(CPU_Z80.regPC)}  ${ins.texte}`);
             break;
@@ -3380,6 +3644,59 @@ for (const action of actions) {
         case 'keyup': {
             keyUp(action.name);
             log(`[keyup] ${action.name}`);
+            break;
+        }
+
+        case 'replayLoad': {
+            const result = replayLoadFile(action.file, action.autoplay);
+            if (jsonMode) {
+                out(JSON.stringify({ type: action.autoplay ? 'replay' : 'replayLoad', ...result }));
+            } else if (action.autoplay) {
+                log(`[replay] ${action.file} chargé et relecture lancée — ${result.events} entrée(s), ${result.durationSeconds.toFixed(2)} s`);
+            } else {
+                log(`[replay] ${action.file} chargé — ${result.events} entrée(s), ${result.durationSeconds.toFixed(2)} s`);
+            }
+            break;
+        }
+
+        case 'replayPlay': {
+            startReplayPlayback();
+            const info = replayInfoData();
+            if (jsonMode) out(JSON.stringify({ type: 'replayPlay', ...info }));
+            else log(`[replay] relecture lancée — ${info.events} entrée(s), ${info.durationSeconds.toFixed(2)} s`);
+            break;
+        }
+
+        case 'replayStop': {
+            const R = replayApi();
+            if (R.state === 'recording') R.stopRecording();
+            else if (R.state === 'replaying') R.stopReplay();
+            const info = replayInfoData();
+            if (jsonMode) out(JSON.stringify({ type: 'replayStop', ...info }));
+            else log(`[replay] arrêté — ${info.events} entrée(s), ${info.durationSeconds.toFixed(2)} s`);
+            break;
+        }
+
+        case 'replayRecord': {
+            replayApi().startRecording();
+            const info = replayInfoData();
+            if (jsonMode) out(JSON.stringify({ type: 'replayRecord', ...info }));
+            else log('[replay] enregistrement démarré');
+            break;
+        }
+
+        case 'replaySave': {
+            const result = replaySaveFile(action.file);
+            if (jsonMode) out(JSON.stringify({ type: 'replaySave', ...result }));
+            else log(`[replay] sauvegardé : ${action.file} — ${result.savedEvents} entrée(s), ${result.durationSeconds.toFixed(2)} s`);
+            break;
+        }
+
+        case 'replayInfo': {
+            const info = replayInfoData();
+            if (jsonMode) out(JSON.stringify({ type: 'replayInfo', ...info }));
+            else out(`[replay] état=${info.state} · ${info.events} entrée(s) · ${info.durationSeconds.toFixed(2)} s`
+                + `${info.hasSnapshot ? ' · snapshot de départ' : ' · sans snapshot'}`);
             break;
         }
 

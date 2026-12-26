@@ -307,6 +307,26 @@ const AppMain = {
 
 
 // ---------------------------------------------------------------------------
+// Renderer selection (?renderer=canvas|webgpu|auto)
+// ---------------------------------------------------------------------------
+
+/**
+ * Reads the optional `renderer` URL parameter used by the local pilot
+ * interface (and handy for embedding a forced backend).
+ *
+ * @returns {"auto"|"canvas2d"|"webgpu"} Requested renderer mode.
+ */
+function _requestedRendererMode() {
+    try {
+        const params = new URLSearchParams(window.location.search || "");
+        const raw = String(params.get("renderer") || params.get("render") || "").trim().toLowerCase();
+        if (raw === "canvas" || raw === "canvas2d" || raw === "2d") return "canvas2d";
+        if (raw === "webgpu" || raw === "gpu") return "webgpu";
+    } catch (e) { /* no URLSearchParams: keep auto */ }
+    return "auto";
+}
+
+// ---------------------------------------------------------------------------
 // Bootstrap — synchronous startup followed by optional async WebGPU upgrade
 // ---------------------------------------------------------------------------
 
@@ -358,12 +378,19 @@ const AppMain = {
     //   seal() prevents new properties but allows existing ones to be mutated.
     //   Video_Hardware.display is already declared, so it can be replaced.
     //
-    if (typeof WebGPURenderer !== "undefined" && navigator.gpu) {
+        const rendererMode = _requestedRendererMode();
+    if (rendererMode === "canvas2d") {
+        // Explicit Canvas 2D request: never attempt the WebGPU overlay.
+        _syncFilterSelector("canvas2d");
+    } else if (typeof WebGPURenderer !== "undefined" && navigator.gpu) {
         _installWebGPUAsync();
     } else {
+        if (rendererMode === "webgpu") {
+            console.warn("[Renderer] WebGPU demandé mais indisponible — repli Canvas 2D.");
+        }
         _syncFilterSelector("canvas2d");
     }
-    };
+        };
 
     // Replacement for `$(document).ready(fn)`.
     // `demarrer` is declared inside the IIFE, so the guard is placed here too.
