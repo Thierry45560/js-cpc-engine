@@ -313,7 +313,9 @@ Development and debugging tools: breakpoints (PC, register, opcode, memory), sin
 disassembly, memory read/write, access tracing, instruction history, registers, snapshots and
 sprite/sound extraction.
 
-Recent options for assisted development: `--load-bin FILE[,ADDR][:EXEC][:H][:PHYS]` loads a
+Recent options for assisted development: `--crtc TYPE` selects the CRTC variant
+(`0`/HD6845S, `1`/UM6845R, `2`/MC6845, `3`/CPC+ ASIC; default `type1` on 6128,
+`type3` on CPC+), kept in the `--cpc` state. `--load-bin FILE[,ADDR][:EXEC][:H][:PHYS]``--load-bin FILE[,ADDR][:EXEC][:H][:PHYS]` loads a
 host binary into RAM (address or label; `:PHYS` = physical RAM) and
 `--save-bin FILE,ADDR,LENGTH[:PHYS]` extracts a memory region as raw binary. `--sym FILE`
 loads `LABEL = HEX` symbols (`0x`, `$`, `&`, `#` prefixes, `DEF LABEL #HEX` form)

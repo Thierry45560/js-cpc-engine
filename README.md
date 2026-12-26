@@ -311,7 +311,9 @@ Outils de développement et de débogage : points d'arrêt (PC, registre, opcode
 pas à pas, désassemblage, lecture/écriture mémoire, trace des accès, historique des
 instructions, registres, snapshots et extraction de sprites/son.
 
-Options récentes pour le développement assisté : `--load-bin FICHIER[,ADR][:EXEC][:H][:PHYS]`
+Options récentes pour le développement assisté : `--crtc TYPE` choisit la variante de CRTC
+(`0`/HD6845S, `1`/UM6845R, `2`/MC6845, `3`/ASIC CPC+ ; défaut `type1` sur 6128,
+`type3` sur CPC+), conservée dans l'état `--cpc`. `--load-bin FICHIER[,ADR][:EXEC][:H][:PHYS]``--load-bin FICHIER[,ADR][:EXEC][:H][:PHYS]`
 charge un binaire de l'hôte en RAM (adresse ou label ; `:PHYS` = RAM physique) et
 `--save-bin FICHIER,ADR,LONGUEUR[:PHYS]` extrait une zone mémoire en binaire brut.
 `--sym FICHIER` charge des symboles `LABEL = HEX` (préfixes `0x`, `$`, `&`, `#`, forme

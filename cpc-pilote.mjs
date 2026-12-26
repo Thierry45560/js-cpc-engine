@@ -68,8 +68,8 @@ CPC VIRTUEL PERSISTANT (--cpc)
                           de machine et --dsk fournies) ; nécessite --cpc.
   --no-save               ne réécrit pas le fichier d'état en fin de commande (observation
                           seule) ; nécessite --cpc.
-  Note : avec --cpc, --rom/--layout/--machine/--cpr ne servent qu'à la création ou avec --new ;
-  ils sont ignorés (avec avertissement) quand le fichier d'état existe déjà.
+  Note : avec --cpc, --rom/--layout/--machine/--cpr/--crtc ne servent qu'à la création ou avec
+  --new ; ils sont ignorés (avec avertissement) quand le fichier d'état existe déjà.
 
 BINAIRES HÔTE ET SYMBOLES
   --load-bin FICHIER[,ADR][:EXEC][:H][:PHYS]
@@ -100,6 +100,12 @@ MACHINE (options globales, prises en compte à la création)
   --rom LANGUE            firmware : english (défaut), french, spanish
   --layout US|FR|ES       disposition du clavier (défaut selon la langue du firmware)
   --machine 6128|plus     6128 (défaut) ou CPC+ (464+/6128+) ; --cpr implique plus
+  --crtc TYPE             variante de CRTC émulée : 0, type0 ou hd6845s (HD6845S) ;
+                          1, type1 ou um6845r (UM6845R, défaut du 6128) ;
+                          2, type2 ou mc6845 (MC6845) ;
+                          3, type3 ou asic (ASIC CPC+, défaut avec --machine plus / --cpr).
+                          Option de machine : fixée à la création / avec --new, conservée
+                          dans l'état --cpc et réappliquée par --restart.
   --ram N                 mémoire vive : 64, 128, 512 ou 4096 Ko (défaut 128).
                           64 = 64 Ko linéaire ; 128 = 6128 sans extension ;
                           512 = extension Dk'tronics ; 4096 = 4 Mo. Autres valeurs refusées.
@@ -594,10 +600,28 @@ function parseBpMemSpec(spec) {
 // ---------------------------------------------------------------------------
 
 const machineOpts = {
-    rom: 'english', layout: null, machine: '6128', cpr: null, ramKB: 128,
+    rom: 'english', layout: null, machine: '6128', cpr: null, crtc: null, ramKB: 128,
     dskA: null, dskB: null, joystick: true, quiet: false,
 };
 const RAM_SIZES = [64, 128, 512, 4096];
+const CRTC_KEYS = ['type0', 'type1', 'type2', 'type3'];
+const CRTC_ALIASES = {
+    '0': 'type0', type0: 'type0', hd6845s: 'type0', hd6845: 'type0', '6845s': 'type0',
+    '1': 'type1', type1: 'type1', um6845r: 'type1', um6845: 'type1', '6845r': 'type1',
+    '2': 'type2', type2: 'type2', mc6845: 'type2', '6845': 'type2',
+    '3': 'type3', type3: 'type3', asic: 'type3', 'cpc+': 'type3', plus: 'type3',
+};
+const CRTC_LABELS = {
+    type0: 'type0/HD6845S', type1: 'type1/UM6845R', type2: 'type2/MC6845', type3: 'type3/ASIC CPC+',
+};
+
+function parseCrtcSpec(raw) {
+    const v = String(raw).trim().toLowerCase();
+    if (!CRTC_ALIASES[v]) {
+        fail(`--crtc : 0..3 attendu (ou type0..type3, hd6845s, um6845r, mc6845, asic) — reçu « ${raw} »`);
+    }
+    return CRTC_ALIASES[v];
+}
 
 /** Anciens états approximatifs → palier natif le plus proche. */
 function normalizeRamKB(v) {
@@ -689,6 +713,11 @@ for (let i = 0; i < args.length; i++) {
             if (!RAM_SIZES.includes(n)) fail(`--ram : 64, 128, 512 ou 4096 (reçu « ${n} »)`);
             machineOpts.ramKB = n;
             explicitMachineOpts.add('--ram');
+            break;
+        }
+        case '--crtc': {
+            machineOpts.crtc = parseCrtcSpec(val());
+            explicitMachineOpts.add('--crtc');
             break;
         }
         case '--cpr':  machineOpts.cpr = val(); explicitMachineOpts.add('--cpr'); break;
@@ -1189,6 +1218,7 @@ function currentConfig() {
         rom: machineOpts.rom,
         layout: machineOpts.layout || layoutForRom[machineOpts.rom],
         machine: plus ? 'plus' : '6128',
+        crtc: machineOpts.crtc || (plus ? 'type3' : 'type1'),
         cpr: machineOpts.cpr ? path.resolve(process.cwd(), machineOpts.cpr) : null,
         joystick: machineOpts.joystick,
         ramKB: machineOpts.ramKB,
@@ -1201,19 +1231,26 @@ function currentConfig() {
 function normalizeConfig(m) {
     const src = m && typeof m === 'object' ? m : {};
     const rom = ['english', 'french', 'spanish'].includes(src.rom) ? src.rom : 'english';
+    const machine = src.machine === 'plus' ? 'plus' : '6128';
     return {
         rom,
         layout: ['US', 'FR', 'ES'].includes(src.layout) ? src.layout : layoutForRom[rom],
-        machine: src.machine === 'plus' ? 'plus' : '6128',
+        machine,
+        crtc: CRTC_KEYS.includes(src.crtc) ? src.crtc : (machine === 'plus' ? 'type3' : 'type1'),
         cpr: src.cpr ? String(src.cpr) : null,
         joystick: src.joystick !== false,
         ramKB: normalizeRamKB(src.ramKB),
     };
 }
 
+let activeCrtcType = 'type1';
+
 function boot(config, opts = {}) {
     const plus = config.machine === 'plus' || !!config.cpr;
     applyMachineType(plus ? 4 : 2);
+    const crtcKey = CRTC_KEYS.includes(config.crtc) ? config.crtc : (plus ? 'type3' : 'type1');
+    const crtcImpl = { type0: CRTC_Type0, type1: CRTC_Type1, type2: CRTC_Type2, type3: CRTC_Type3 }[crtcKey];
+    activeCrtcType = crtcKey;
 
     const romDir = path.join(ROOT, 'ROM', config.rom);
     const rom = (p) => new Uint8Array(fs.readFileSync(p));
@@ -1254,7 +1291,6 @@ function boot(config, opts = {}) {
         }
         ROM_Manager.selectAsicRom(0);
         ROM_Manager.selectRom(0);
-        CRTC_Manager.P(CRTC_Type3);
     } else {
         const lower = path.join(romDir, '6128.ROM');
         const basic = path.join(romDir, 'BASIC1-1.ROM');
@@ -1266,8 +1302,8 @@ function boot(config, opts = {}) {
         ROM_Manager.loadUpperRom(7, rom(amsdos));
         Emulator_Core.reset();
         ROM_Manager.loadROMs();
-        CRTC_Manager.P(CRTC_Type1);
     }
+    CRTC_Manager.P(crtcImpl);
 
     // Taille mémoire : 6128 = 128 Ko de base ; au-delà, carte d'extension.
     // Paliers natifs du moteur : 64 Ko (linéaire), 128 Ko (sans extension),
@@ -1294,7 +1330,7 @@ function boot(config, opts = {}) {
     insertDisk(config.dskB, Floppy_Drive_B);
     if (config.dskB) Floppy_Drive_B.ready = true;
 
-    log(`[machine] CPC ${plus ? '+' : '6128'} · ${ramKB} Ko · ROM ${config.rom} · clavier ${CPC_INPUT.keyboard.layout}`
+    log(`[machine] CPC ${plus ? '+' : '6128'} · ${ramKB} Ko · ROM ${config.rom} · clavier ${CPC_INPUT.keyboard.layout} · CRTC ${CRTC_LABELS[crtcKey]}`
         + (config.dskA ? ` · A: ${path.basename(config.dskA)}` : '')
         + (config.dskB ? ` · B: ${path.basename(config.dskB)}` : ''));
 }
@@ -1831,6 +1867,7 @@ function dumpData() {
         instruction: { bytes: Array.from(ici.octets), bytesHex: ici.octets.map((b) => hex(b, 2)).join(' '), text: ici.texte },
         stack: { bytes: stackBytes, top: read8(sp) | (read8(sp + 1) << 8) },
         crtc: {
+            type: activeCrtcType,
             registers: Array.from(CRTC_Manager.registers),
             startAddress: CRTC_Manager.startAddress,
             vcc: CRTC_Manager.vcc,
@@ -1876,7 +1913,7 @@ function dumpState() {
     const sp = z.SP;
     out(`pile : ${[0, 1, 2, 3].map((i) => hex(read8(sp + i), 2)).join(' ')} -> ${hex(read8(sp) | (read8(sp + 1) << 8))}`);
 
-    out('CRTC : ' + Array.from(CRTC_Manager.registers).map((v, i) => `R${i}=${hex(v, 2)}`).join(' '));
+    out(`CRTC (${CRTC_LABELS[activeCrtcType] || activeCrtcType}) : ` + Array.from(CRTC_Manager.registers).map((v, i) => `R${i}=${hex(v, 2)}`).join(' '));
     out(`CRTC : start=${hex(CRTC_Manager.startAddress)} vcc=${CRTC_Manager.vcc} vlc=${CRTC_Manager.vlc_crtc} hcc=${CRTC_Manager.hcc_counter}`);
     out(`GA : mode=${Video_Hardware.renderMode} pen=${Palette_Colors.selectedPen} romcfg=${hex(ROM_Manager.configRegister, 2)}`
         + ` banking=${hex(Memory_Manager.bankingRegister, 2)} banks=[${Array.from(Memory_Manager.Bank).map((b) => b / 16384).join(',')}]`
@@ -2788,7 +2825,10 @@ function loadSna(file) {
     if (Floppy_Drive_A.ledElement) Floppy_Drive_A.ledElement = stubEl();
     SNA_Parser.parseFile(new Uint8Array(fs.readFileSync(full)));
     applyMachineType(Machine_Type);
-    if (Machine_Type >= 4 && CRTC_Manager.P) CRTC_Manager.P(CRTC_Type3);
+    if (Machine_Type >= 4 && CRTC_Manager.P) {
+        CRTC_Manager.P(CRTC_Type3);
+        activeCrtcType = 'type3';
+    }
     if (jsonMode) {
         out(JSON.stringify({ type: 'load', file, pc: CPU_Z80.regPC, machine: Machine_Type, tStates: Emulator_Core.tStates }));
     } else {
@@ -3033,6 +3073,7 @@ function captureState(config) {
             rom: config.rom,
             layout: CPC_INPUT.keyboard.layout,
             machine: config.machine,
+            crtc: config.crtc || activeCrtcType,
             cpr: config.cpr || null,
             joystick: config.joystick !== false,
             ramKB: config.ramKB || 128,

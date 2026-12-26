@@ -315,7 +315,9 @@ Herramientas de desarrollo y depuración: puntos de ruptura (PC, registro, opcod
 paso a paso, desensamblado, lectura/escritura de memoria, traza de accesos, historial de
 instrucciones, registros, snapshots y extracción de sprites/sonido.
 
-Opciones recientes para el desarrollo asistido: `--load-bin ARCHIVO[,DIR][:EXEC][:H][:PHYS]`
+Opciones recientes para el desarrollo asistido: `--crtc TIPO` elige la variante de CRTC
+(`0`/HD6845S, `1`/UM6845R, `2`/MC6845, `3`/ASIC CPC+; por defecto `type1` en 6128,
+`type3` en CPC+), conservada en el estado `--cpc`. `--load-bin ARCHIVO[,DIR][:EXEC][:H][:PHYS]``--load-bin ARCHIVO[,DIR][:EXEC][:H][:PHYS]`
 carga un binario del host en RAM (dirección o etiqueta; `:PHYS` = RAM física) y
 `--save-bin ARCHIVO,DIR,LONGITUD[:PHYS]` extrae una zona de memoria como binario bruto.
 `--sym ARCHIVO` carga símbolos `LABEL = HEX` (prefijos `0x`, `$`, `&`, `#`, forma
