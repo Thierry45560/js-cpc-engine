@@ -115,9 +115,6 @@ integración y llame a `JSCPCFloat.open(url, anchura, altura)`:
 <script src="https://www.js-cpc.fr/js/ui/pages/embed-float.js"></script>
 ```
 
-El script también está en este repositorio:
-[`SRC/ui/pages/embed-float.js`](SRC/ui/pages/embed-float.js).
-
 ---
 
 ## ✨ Puntos fuertes
