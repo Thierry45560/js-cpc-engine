@@ -30,11 +30,13 @@ import vm from 'node:vm';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import http from 'node:http';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
+const screenDaemonMode = args.includes('--screen-daemon');
 
 // ---------------------------------------------------------------------------
 //  Aide
@@ -119,14 +121,29 @@ MACHINE (options globales, prises en compte à la création)
   --no-joystick           désactive le joystick ; flèches = touches CPC (Ctrl/Alt = tir)
   --quiet                 masque les lignes de progression (les résultats demandés restent)
 
-INTERFACE WEB LOCALE (CANVAS / WEBGPU)
-  --interface [MODE]      lance un serveur HTTP local et ouvre la Console CPC dans le navigateur.
+INTERFACE VIDÉO LOCALE (MIROIR DE L'ÉMULATEUR CLI)
+  --interface [MODE]      ouvre une fenêtre flottante (Chrome/Edge en mode application, repli
+                          navigateur) qui affiche l'état vidéo de l'émulateur piloté par
+                          cette commande. Se combine avec --cpc et les actions ; se ferme
+                          avec la fenêtre. En mode interface, l'émulation est cadencée à la
+                          vitesse réelle pour suivre le jeu (--wait 10 dure 10 s réelles).
                           MODE : canvas (Canvas 2D forcé), webgpu (WebGPU) ou auto (défaut :
                           WebGPU si le navigateur le permet, sinon Canvas 2D). Alias --ui.
-                          Mode autonome : ne se combine ni avec --cpc ni avec des actions ;
-                          s'arrête avec Ctrl+C.
   --port N                port TCP local du serveur d'interface (défaut 8777)
-  --no-open               n'ouvre pas le navigateur (affiche seulement l'URL à ouvrir)
+  --no-open               n'ouvre pas la fenêtre (affiche seulement l'URL du miroir)
+
+SORTIE VIDÉO PERSISTANTE (COMME L'ÉCRAN D'UN VRAI CPC)
+  --output-screen on      démarre une sortie vidéo persistante (démon détaché) et ouvre la
+                          fenêtre. Ensuite, chaque commande CLI sans option affiche son
+                          écran dans la même fenêtre : rien à rallumer. Pendant une
+                          commande, l'émulation est cadencée à la vitesse réelle.
+  --output-screen off     arrête la sortie vidéo et son serveur (la fenêtre se ferme ou
+                          affiche « sortie vidéo arrêtée »).
+  output_screen:on|off    même chose en argument direct : node cpc-pilote.mjs output_screen:on
+  --screen-port N         port TCP du démon de sortie vidéo (défaut 8788)
+  --screen-no-open        n'ouvre pas la fenêtre (affiche l'URL)
+                          Dans la fenêtre, F5 (ou le bouton Arrêter) interrompt la
+                          simulation en cours ; la fenêtre et la sortie vidéo restent actives.
 
 TEMPS ÉMULÉ ET EXÉCUTION
   --wait SECONDES         avance de SECONDES secondes émulées, de façon déterministe ; les
@@ -325,9 +342,9 @@ EXEMPLES
   node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 8 --save etat.sna
   node cpc-pilote.mjs --load etat.sna --history 16 --until-pc 4000 --dump
 
-  # Interface web locale Canvas 2D ou WebGPU
-  node cpc-pilote.mjs --interface canvas --port 8777
-  node cpc-pilote.mjs --ui webgpu
+  # Interface vidéo locale : miroir de l'écran de l'émulateur piloté par le CLI
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 5 --interface canvas --port 8777
+  node cpc-pilote.mjs --cpc jeu.cpc --wait 3 --ui webgpu
 
   # Replay clavier : enregistrer une séquence puis la rejouer
   node cpc-pilote.mjs --dsk DSK/PHX.DSK --replay-record --type 'RUN"PHX.\\r' --wait 3 \\
@@ -354,22 +371,173 @@ function hex(v, n = 4) {
 }
 
 // ---------------------------------------------------------------------------
-//  Mode interface locale (Console CPC servie par un petit serveur HTTP)
+//  Mode interface locale — miroir vidéo de l'émulateur headless
 // ---------------------------------------------------------------------------
 
-const INTERFACE_MIME = {
-    '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
-    '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-    '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
-    '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
-    '.xml': 'application/xml; charset=utf-8', '.svg': 'image/svg+xml',
-    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-    '.webp': 'image/webp', '.ico': 'image/x-icon', '.wasm': 'application/wasm',
-    '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf',
-    '.rom': 'application/octet-stream', '.dsk': 'application/octet-stream',
-    '.sna': 'application/octet-stream', '.cpr': 'application/octet-stream',
-    '.wav': 'audio/wav', '.zip': 'application/zip',
-};
+// Le moteur n'est chargé qu'après le démarrage du serveur : tant qu'il n'est pas prêt,
+// les requêtes d'image reçoivent 204 et la fenêtre affiche « En attente du moteur… ».
+let interfaceEngineReady = false;
+let interfaceFinished = false;
+let interfaceFrameCache = { crc: -1, seq: 0, png: null };
+
+// En mode interface, l'émulation est freinée à la vitesse réelle : sans cela, un
+// --wait de 10 s se termine en une fraction de seconde et la fenêtre ne montre
+// que l'image finale au lieu du déroulement du jeu.
+const interfacePacing = { enabled: false };
+const PACING_SLICE_TICKS = 20_000; // 20 ms émulées entre deux respirations
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const VIEWER_HTML = String.raw`<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JS-CPC — sortie vidéo</title>
+<style>
+html, body { margin: 0; height: 100%; background: #0d0d0d; color: #ddd; font-family: Consolas, monospace; }
+body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 12px; box-sizing: border-box; }
+header { display: flex; gap: 16px; align-items: center; justify-content: space-between; width: min(100%, 768px); font-size: 12px; }
+#status { color: #8ecfff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#screen { width: min(100%, 768px); height: auto; image-rendering: pixelated; background: #000; border: 1px solid #333; box-shadow: 0 0 24px rgba(0, 120, 255, .15); }
+#stop { font: inherit; font-size: 12px; color: #ddd; background: #262626; border: 1px solid #444; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+#stop:hover { background: #333; border-color: #666; }
+</style>
+</head>
+<body>
+<header><span>JS-CPC — sortie vidéo</span><span id="status">Chargement…</span><button id="stop" title="Arrête la simulation en cours sans fermer la fenêtre">Arrêter (F5)</button></header>
+<canvas id="screen" width="768" height="272"></canvas>
+<script>
+(function () {
+  var params = new URLSearchParams(location.search);
+  var mode = (params.get("renderer") || "auto").toLowerCase();
+  var canvas = document.getElementById("screen");
+  var statusEl = document.getElementById("status");
+  var renderer = null;
+
+  function createCanvas2D() {
+    var ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    return { kind: "Canvas 2D", draw: function (bitmap) { ctx.drawImage(bitmap, 0, 0); } };
+  }
+
+  async function createWebGPU() {
+    if (!navigator.gpu) return null;
+    var adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) return null;
+    var device = await adapter.requestDevice();
+    var context = canvas.getContext("webgpu");
+    if (!context) return null;
+    var format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device: device, format: format, alphaMode: "opaque" });
+    var tex = device.createTexture({
+      size: [canvas.width, canvas.height, 1],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+    });
+    var sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+    var code =
+      "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n" +
+      "@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {\n" +
+      "  var p = array<vec2f,3>(vec2f(-1.0,-1.0), vec2f(3.0,-1.0), vec2f(-1.0,3.0));\n" +
+      "  var uv = array<vec2f,3>(vec2f(0.0,1.0), vec2f(2.0,1.0), vec2f(0.0,-1.0));\n" +
+      "  var o: VOut; o.pos = vec4f(p[i], 0.0, 1.0); o.uv = uv[i]; return o;\n" +
+      "}\n" +
+      "@group(0) @binding(0) var samp: sampler;\n" +
+      "@group(0) @binding(1) var tex: texture_2d<f32>;\n" +
+      "@fragment fn fs(in: VOut) -> @location(0) vec4f { return textureSample(tex, samp, in.uv); }";
+    var shader = device.createShaderModule({ code: code });
+    var pipeline = device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: shader, entryPoint: "vs" },
+      fragment: { module: shader, entryPoint: "fs", targets: [{ format: format }] },
+      primitive: { topology: "triangle-list" }
+    });
+    var bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: sampler }, { binding: 1, resource: tex.createView() }]
+    });
+    return {
+      kind: "WebGPU",
+      draw: function (bitmap) {
+        device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [canvas.width, canvas.height]);
+        var encoder = device.createCommandEncoder();
+        var pass = encoder.beginRenderPass({ colorAttachments: [{
+          view: context.getCurrentTexture().createView(),
+          loadOp: "clear", clearValue: { r: 0, g: 0, b: 0, a: 1 }, storeOp: "store"
+        }] });
+        pass.setPipeline(pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3); pass.end();
+        device.queue.submit([encoder.finish()]);
+      }
+    };
+  }
+
+  async function initRenderer() {
+    if (mode === "webgpu" || mode === "gpu" || mode === "auto") {
+      try {
+        var gpu = await createWebGPU();
+        if (gpu) { renderer = gpu; return; }
+      } catch (e) { console.warn("[webgpu]", e); }
+    }
+    renderer = createCanvas2D();
+  }
+
+  var since = -1;
+  async function pollFrames() {
+    try {
+      var res = await fetch("/__video/frame.png?since=" + since, { cache: "no-store" });
+      if (res.status === 200) {
+        var seqHeader = res.headers.get("X-Frame-Seq");
+        if (seqHeader !== null) since = Number(seqHeader);
+        var blob = await res.blob();
+        var bitmap = await createImageBitmap(blob);
+        renderer.draw(bitmap);
+        if (bitmap.close) bitmap.close();
+      }
+    } catch (e) {}
+    setTimeout(pollFrames, 80);
+  }
+
+  async function pollStatus() {
+    try {
+      var res = await fetch("/__video/status", { cache: "no-store" });
+      var s = await res.json();
+      if (!s.ready) {
+        statusEl.textContent = s.message || "En attente de commande…";
+      } else {
+        statusEl.textContent = (renderer ? renderer.kind + " · " : "")
+          + "T=" + Number(s.seconds).toFixed(3) + " s · PC=" + s.pc
+          + (s.message ? " · " + s.message : (s.finished ? " · terminé — fermez la fenêtre" : ""));
+      }
+    } catch (e) {
+      statusEl.textContent = "Serveur arrêté";
+    }
+  }
+
+  async function stopSimulation() {
+    try {
+      await fetch("/__video/control", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" })
+      });
+      statusEl.textContent = "Arrêt demandé…";
+    } catch (e) {}
+  }
+
+  document.getElementById("stop").addEventListener("click", stopSimulation);
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "F5") { ev.preventDefault(); stopSimulation(); }
+  });
+
+  initRenderer().then(function () {
+    pollFrames();
+    pollStatus();
+    setInterval(pollStatus, 500);
+  });
+})();
+</script>
+</body>
+</html>`;
 
 function openInBrowser(url) {
     try {
@@ -385,43 +553,402 @@ function openInBrowser(url) {
     }
 }
 
+/** Cherche un navigateur Chromium capable d'ouvrir une fenêtre autonome (--app). */
+function findAppBrowser() {
+    const candidates = [];
+    if (process.platform === 'win32') {
+        const bases = [
+            process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+            process.env['PROGRAMFILES(X86)'] && path.join(process.env['PROGRAMFILES(X86)'], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+            process.env['PROGRAMFILES(X86)'] && path.join(process.env['PROGRAMFILES(X86)'], 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        ];
+        for (const p of bases) if (p) candidates.push(p);
+    } else if (process.platform === 'darwin') {
+        candidates.push(
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        );
+    } else {
+        candidates.push('google-chrome', 'chromium', 'chromium-browser', 'microsoft-edge', 'brave-browser');
+    }
+    for (const exe of candidates) {
+        try { if (fs.existsSync(exe)) return exe; } catch (e) { /* chemin invalide */ }
+    }
+    return null;
+}
+
+/** Ouvre une fenêtre flottante sans onglets ni barre d'adresse (Chrome/Edge --app). */
+function openInAppWindow(url) {
+    const exe = findAppBrowser();
+    if (!exe) return null;
+    let profileDir = null;
+    try { profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpc-interface-')); } catch (e) { /* profil jetable facultatif */ }
+    const appArgs = [
+        `--app=${url}`,
+        '--window-size=1120,860',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-features=Translate',
+    ];
+    if (profileDir) appArgs.push(`--user-data-dir=${profileDir}`);
+    let child;
+    try {
+        child = spawn(exe, appArgs, { stdio: 'ignore' });
+    } catch (e) {
+        if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (e2) { /* ignore */ } }
+        return null;
+    }
+    const cleanup = () => {
+        if (!profileDir) return;
+        setTimeout(() => {
+            try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+            catch (e) { /* profil temporaire laissé si verrouillé */ }
+        }, 400);
+    };
+    return { child, cleanup, exe };
+}
+
+/** Ferme le serveur et les connexions HTTP encore ouvertes. */
+async function closeInterfaceServer(server) {
+    await new Promise((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    });
+}
+
+// ---------------------------------------------------------------------------
+//  Sortie vidéo persistante (démon) — la fenêtre survit aux commandes CLI
+// ---------------------------------------------------------------------------
+
+function readRequestBody(req, limit = 8 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let size = 0;
+        req.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > limit) { reject(new Error('corps trop volumineux')); req.destroy(); return; }
+            chunks.push(chunk);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
+    });
+}
+
+/** Démon : garde la dernière image et l'état poussés par les commandes CLI. */
+async function runScreenDaemon(port) {
+    let png = null;
+    let frameSeq = 0;
+    let stopSeq = 0;
+    let lastViewerAt = 0;
+    let status = { ready: false, running: false, message: 'en attente de commande' };
+    const server = http.createServer(async (req, res) => {
+        let pathname = '/';
+        let search = new URLSearchParams();
+        try {
+            const u = new URL(req.url || '/', 'http://127.0.0.1');
+            pathname = decodeURIComponent(u.pathname);
+            search = u.searchParams;
+        } catch (e) {
+            res.writeHead(400); res.end('Bad Request'); return;
+        }
+        const isGet = req.method === 'GET' || req.method === 'HEAD';
+        if (isGet) lastViewerAt = Date.now();
+        if (pathname === '/' || pathname === '/index.html') {
+            const body = Buffer.from(VIEWER_HTML, 'utf8');
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+            res.end(req.method === 'HEAD' ? undefined : body);
+            return;
+        }
+        if (pathname === '/__video/status') {
+            const body = Buffer.from(JSON.stringify({
+                daemon: true,
+                ready: !!png,
+                viewer: Date.now() - lastViewerAt < 6000,
+                frameSeq,
+                stopSeq,
+                ...status,
+            }), 'utf8');
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+            res.end(req.method === 'HEAD' ? undefined : body);
+            return;
+        }
+        if (pathname === '/__video/frame.png') {
+            if (!png) { res.writeHead(204, { 'Cache-Control': 'no-store' }); res.end(); return; }
+            const since = Number(search.get('since'));
+            if (Number.isFinite(since) && since === frameSeq) {
+                res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Frame-Seq': String(frameSeq) });
+                res.end();
+                return;
+            }
+            res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': png.length, 'Cache-Control': 'no-store', 'X-Frame-Seq': String(frameSeq) });
+            res.end(req.method === 'HEAD' ? undefined : png);
+            return;
+        }
+        if (pathname === '/__video/control') {
+            if (isGet) {
+                const body = Buffer.from(JSON.stringify({ stopSeq }), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+                res.end(req.method === 'HEAD' ? undefined : body);
+                return;
+            }
+            if (req.method === 'POST') {
+                try {
+                    const raw = await readRequestBody(req, 64 * 1024);
+                    const data = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+                    if (data && data.action === 'stop') stopSeq++;
+                } catch (e) { /* corps invalide : ignorer */ }
+                const body = Buffer.from(JSON.stringify({ stopSeq }), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+                res.end(body);
+                return;
+            }
+        }
+        if (pathname === '/__video/push' && req.method === 'POST') {
+            try {
+                const raw = await readRequestBody(req);
+                const data = JSON.parse(raw.toString('utf8'));
+                if (typeof data.png === 'string' && data.png.length > 0) {
+                    png = Buffer.from(data.png, 'base64');
+                    frameSeq++;
+                }
+                if (data.status && typeof data.status === 'object') status = data.status;
+                const body = Buffer.from(JSON.stringify({ frameSeq }), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
+                res.end(body);
+            } catch (e) {
+                res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Bad Request');
+            }
+            return;
+        }
+        if (pathname === '/__video/shutdown' && req.method === 'POST') {
+            status = { ready: !!png, running: false, message: 'sortie vidéo arrêtée' };
+            res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ ok: true }));
+            setTimeout(() => { server.close(); }, 100);
+            return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+    });
+    server.once('error', () => process.exit(0)); // port déjà pris : un démon écoute déjà
+    server.listen(port, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    await new Promise((resolve) => server.once('close', resolve));
+}
+
+if (screenDaemonMode) {
+    const pi = args.indexOf('--port');
+    const port = pi >= 0 && args[pi + 1] ? Number(args[pi + 1]) : 8788;
+    await runScreenDaemon(Number.isFinite(port) && port > 0 ? port : 8788);
+    process.exit(0);
+}
+
+/** Requête HTTP courte vers le démon de sortie vidéo (null si absent). */
+function screenHttp(method, urlPath, body, timeout = 800) {
+    return new Promise((resolve) => {
+        const req = http.request({
+            host: '127.0.0.1',
+            port: screenOpts.port,
+            path: urlPath,
+            method,
+            headers: body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : undefined,
+            timeout,
+        }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const buffer = Buffer.concat(chunks);
+                let json = null;
+                if ((res.headers['content-type'] || '').includes('application/json')) {
+                    try { json = JSON.parse(buffer.toString('utf8')); } catch (e) { /* réponse non JSON */ }
+                }
+                resolve({ status: res.statusCode, json, buffer });
+            });
+        });
+        req.on('timeout', () => { req.destroy(); resolve(null); });
+        req.on('error', () => resolve(null));
+        if (body) req.write(body);
+        req.end();
+    });
+}
+
+async function screenDaemonStatus() {
+    const r = await screenHttp('GET', '/__video/status', null, 400);
+    return r && r.json && r.json.daemon ? r.json : null;
+}
+
+/** Démarre le démon détaché s'il ne tourne pas déjà ; il survit aux commandes. */
+async function startScreenDaemon() {
+    if (await screenDaemonStatus()) return true;
+    const self = process.argv[1] ? path.resolve(process.argv[1]) : fileURLToPath(import.meta.url);
+    try {
+        const child = spawn(process.execPath, [self, '--screen-daemon', '--port', String(screenOpts.port)], {
+            detached: true, stdio: 'ignore', windowsHide: true, cwd: process.cwd(),
+        });
+        child.on('error', () => {});
+        child.unref();
+    } catch (e) {
+        return false;
+    }
+    for (let i = 0; i < 50; i++) {
+        await sleepMs(100);
+        if (await screenDaemonStatus()) return true;
+    }
+    return false;
+}
+
+function openScreenWindow() {
+    if (!screenOpts.open || screenWindowOpened) return;
+    screenWindowOpened = true;
+    const url = `http://127.0.0.1:${screenOpts.port}/`;
+    const app = openInAppWindow(url);
+    if (app) {
+        console.log(`[screen] fenêtre vidéo : ${path.basename(app.exe)}`);
+        app.child.once('error', () => { app.cleanup(); openInBrowser(url); });
+        app.child.once('exit', () => app.cleanup());
+    } else {
+        openInBrowser(url);
+        console.log(`[screen] fenêtre vidéo : ${url}`);
+    }
+}
+
+/** Envoie l'image et l'état courants au démon (no-op sans sortie vidéo). */
+async function pushScreen(extra = {}) {
+    if (!screenActive) return;
+    const frame = currentFramePng();
+    if (!frame) return;
+    lastScreenPush = Date.now();
+    await screenHttp('POST', '/__video/push', JSON.stringify({
+        png: frame.png.toString('base64'),
+        status: {
+            ready: true,
+            running: !!extra.running,
+            seconds: Emulator_Core.tStates / TICKS_PER_SECOND,
+            pc: hex(CPU_Z80.regPC),
+            message: extra.message || 'prêt',
+        },
+    }), 1500);
+}
+
+/** Image PNG de l'écran courant (mise en cache tant que l'image ne change pas). */
+function currentFramePng() {
+    if (!interfaceEngineReady) return null;
+    try {
+        const vh = Video_Hardware;
+        const buf = vh.pixelBuffer32;
+        if (!buf) return null;
+        const stride = vh.width;
+        const w = stride - 15;
+        const h = vh.height;
+        const rgb = Buffer.alloc(w * h * 3);
+        for (let j = 0; j < h; j++) {
+            for (let i = 0; i < w; i++) {
+                const v = buf[j * stride + (i + 15)];
+                const o = (j * w + i) * 3;
+                rgb[o] = v & 255;
+                rgb[o + 1] = (v >>> 8) & 255;
+                rgb[o + 2] = (v >>> 16) & 255;
+            }
+        }
+        const crc = crc32(rgb);
+        if (interfaceFrameCache.crc !== crc) {
+            interfaceFrameCache = {
+                crc,
+                seq: interfaceFrameCache.seq + 1,
+                png: buildPNG(w, h, rgb),
+            };
+        }
+        return interfaceFrameCache;
+    } catch (e) {
+        return null;
+    }
+}
+
+function interfaceStatusData() {
+    if (!interfaceEngineReady) {
+        return { ready: false, finished: interfaceFinished, frameSeq: interfaceFrameCache.seq };
+    }
+    try {
+        const z = CPU_Z80.getState();
+        return {
+            ready: true,
+            finished: interfaceFinished,
+            tStates: Emulator_Core.tStates,
+            seconds: Emulator_Core.tStates / TICKS_PER_SECOND,
+            pc: hex(z.PC),
+            frameSeq: interfaceFrameCache.seq,
+        };
+    } catch (e) {
+        return { ready: false, finished: interfaceFinished, frameSeq: interfaceFrameCache.seq };
+    }
+}
+
+/** Démarre le miroir vidéo ; la promesse waitClosed se résout à la fermeture de la fenêtre. */
 async function startInterfaceServer(opts) {
-    const rootPrefix = ROOT.endsWith(path.sep) ? ROOT : ROOT + path.sep;
     const server = http.createServer((req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
             res.writeHead(405, { 'Allow': 'GET, HEAD' });
             res.end('Method Not Allowed');
             return;
         }
+        let url;
         let pathname;
         try {
-            pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+            url = new URL(req.url || '/', 'http://127.0.0.1');
+            pathname = decodeURIComponent(url.pathname);
         } catch (e) {
             res.writeHead(400); res.end('Bad Request'); return;
         }
         if (pathname.includes('\0')) { res.writeHead(400); res.end('Bad Request'); return; }
-        if (pathname === '/') pathname = '/emulateur-amstrad-cpc.html';
-        const full = path.resolve(ROOT, '.' + pathname);
-        const rel = path.relative(ROOT, full);
-        if (rel.startsWith('..') || path.isAbsolute(rel)) {
-            res.writeHead(403); res.end('Forbidden'); return;
-        }
-        fs.stat(full, (err, st) => {
-            if (err || !st.isFile()) {
-                res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-                res.end('Not Found'); return;
-            }
-            const type = INTERFACE_MIME[path.extname(full).toLowerCase()] || 'application/octet-stream';
+        if (pathname === '/' || pathname === '/index.html') {
+            const body = Buffer.from(VIEWER_HTML, 'utf8');
             res.writeHead(200, {
-                'Content-Type': type,
-                'Content-Length': st.size,
+                'Content-Type': 'text/html; charset=utf-8',
+                'Content-Length': body.length,
                 'Cache-Control': 'no-store',
             });
-            if (req.method === 'HEAD') { res.end(); return; }
-            const stream = fs.createReadStream(full);
-            stream.on('error', () => res.destroy());
-            stream.pipe(res);
-        });
+            if (req.method === 'HEAD') res.end(); else res.end(body);
+            return;
+        }
+        if (pathname === '/__video/frame.png') {
+            const frame = currentFramePng();
+            if (!frame) {
+                res.writeHead(204, { 'Cache-Control': 'no-store' });
+                res.end();
+                return;
+            }
+            const since = Number(url.searchParams.get('since'));
+            if (Number.isFinite(since) && since === frame.seq) {
+                res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Frame-Seq': String(frame.seq) });
+                res.end();
+                return;
+            }
+            res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Content-Length': frame.png.length,
+                'Cache-Control': 'no-store',
+                'X-Frame-Seq': String(frame.seq),
+            });
+            if (req.method === 'HEAD') res.end(); else res.end(frame.png);
+            return;
+        }
+        if (pathname === '/__video/status') {
+            const body = Buffer.from(JSON.stringify(interfaceStatusData()), 'utf8');
+            res.writeHead(200, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': body.length,
+                'Cache-Control': 'no-store',
+            });
+            if (req.method === 'HEAD') res.end(); else res.end(body);
+            return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
     });
     await new Promise((resolve, reject) => {
         server.once('error', (err) => reject(new Error(err.code === 'EADDRINUSE'
@@ -431,13 +958,46 @@ async function startInterfaceServer(opts) {
     });
     const renderer = opts.mode === 'canvas2d' ? 'canvas' : opts.mode;
     const query = opts.mode === 'auto' ? '' : `?renderer=${renderer}`;
-    const url = `http://127.0.0.1:${opts.port}/emulateur-amstrad-cpc.html${query}`;
+    const url = `http://127.0.0.1:${opts.port}/${query}`;
     const modeLabel = opts.mode === 'canvas2d' ? 'Canvas 2D forcé'
         : opts.mode === 'webgpu' ? 'WebGPU forcé' : 'auto (WebGPU si disponible, sinon Canvas 2D)';
-    console.log(`[interface] serveur local : ${url}`);
-    console.log(`[interface] rendu : ${modeLabel} — Ctrl+C pour quitter`);
-    if (opts.open) openInBrowser(url);
-    else console.log('[interface] navigateur non ouvert (--no-open)');
+    console.log(`[interface] miroir vidéo : ${url}`);
+    console.log(`[interface] rendu : ${modeLabel}`);
+    let serverClosed = false;
+    let resolveClosed;
+    const waitClosed = new Promise((resolve) => { resolveClosed = resolve; });
+    const stop = async () => {
+        if (serverClosed) { resolveClosed(); return; }
+        serverClosed = true;
+        await closeInterfaceServer(server);
+        resolveClosed();
+    };
+    process.once('SIGINT', () => { stop(); });
+    process.once('SIGTERM', () => { stop(); });
+    if (!opts.open) {
+        console.log('[interface] fenêtre non ouverte (--no-open) — Ctrl+C pour quitter');
+    } else {
+        const app = openInAppWindow(url);
+        let launchFailed = false;
+        if (app) {
+            console.log(`[interface] fenêtre vidéo : ${path.basename(app.exe)} — fermez-la pour terminer`);
+            app.child.once('error', () => {
+                launchFailed = true;
+                app.cleanup();
+                console.error('[interface] fenêtre applicative non lancée — repli sur le navigateur');
+                openInBrowser(url);
+                console.log('[interface] fermez l’onglet puis Ctrl+C pour quitter');
+            });
+            app.child.once('exit', () => {
+                app.cleanup();
+                if (!launchFailed) stop();
+            });
+        } else {
+            openInBrowser(url);
+            console.log('[interface] fermez l’onglet puis Ctrl+C pour quitter');
+        }
+    }
+    return { waitClosed, stop };
 }
 
 /** Nombre hexadécimal (0x, $, & ou # facultatif, suffixe h accepté). */
@@ -769,6 +1329,12 @@ let runTimeout = 30;
 let jsonMode = false;
 let breakpointMissed = false;
 const interfaceOpts = { mode: null, port: 8777, open: true };
+const screenOpts = { port: 8788, open: true };
+let screenActive = false;
+let screenAborted = false;
+let screenStopSeq = 0;
+let lastScreenPush = 0;
+let screenWindowOpened = false;
 const actions = [];
 const fileOpts = { path: null, forceNew: false, noSave: false };
 const explicitMachineOpts = new Set();
@@ -910,6 +1476,17 @@ for (let i = 0; i < args.length; i++) {
         }
         case '--no-joystick': flag(); machineOpts.joystick = false; break;
         case '--quiet': flag(); machineOpts.quiet = true; break;
+        case '--output-screen':
+        case '--output_screen':
+        case '--screen': {
+            const v = val().toLowerCase();
+            if (v === 'on' || v === '1' || v === 'true') actions.push({ type: 'screenOn' });
+            else if (v === 'off' || v === '0' || v === 'false') actions.push({ type: 'screenOff' });
+            else fail(`--output-screen : on ou off attendu (reçu « ${v} »)`);
+            break;
+        }
+        case '--screen-port': screenOpts.port = Math.round(decNum(val(), 'port de sortie vidéo')); break;
+        case '--screen-no-open': flag(); screenOpts.open = false; break;
         case '--interface':
         case '--ui': {
             let modeRaw = inline;
@@ -1232,8 +1809,15 @@ for (let i = 0; i < args.length; i++) {
         case '--load': actions.push({ type: 'load', file: val() }); break;
         case '--restart': flag(); actions.push({ type: 'restart' }); break;
 
-        default:
+        default: {
+            const m = /^output[_-]screen:(on|off|1|0|true|false)$/i.exec(arg);
+            if (m) {
+                const on = /^(on|1|true)$/i.test(m[1]);
+                actions.push({ type: on ? 'screenOn' : 'screenOff' });
+                break;
+            }
             fail(`option inconnue : ${arg} (voir --help)`);
+        }
     }
 }
 
@@ -1244,23 +1828,13 @@ if (pendingBps.length > 0) {
     console.error('[cpc-pilote] attention : des points d\'arrêt ne sont suivis d\'aucun --run / --until-pc et seront ignorés.');
 }
 
+let interfaceHandle = null;
 if (interfaceOpts.mode) {
-    if (fileOpts.path || fileOpts.forceNew || fileOpts.noSave) {
-        fail('--interface est un mode autonome : il ne se combine pas avec --cpc, --new ou --no-save');
-    }
-    if (actions.length > 0 || pendingBps.length > 0) {
-        fail('--interface est un mode autonome : retirez les actions (--dsk, --wait, points d\'arrêt…)')
-    }
-    if (explicitMachineOpts.size > 0) {
-        fail('--interface est un mode autonome : les options de machine ne s\'appliquent pas ici');
-    }
     try {
-        await startInterfaceServer(interfaceOpts);
+        interfaceHandle = await startInterfaceServer(interfaceOpts);
     } catch (e) {
         fail(`--interface : ${e.message}`);
     }
-    // Le serveur garde la boucle d'événements active ; on n'exécute pas le scénario headless.
-    await new Promise(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -1672,7 +2246,7 @@ function printHistory(asked) {
     }
 }
 
-function executeRun(action) {
+async function executeRun(action) {
     const bps = [...(action.bps || []), ...(action.includeSaved ? savedBps : [])]
         .map((bp) => ({ ...bp, remaining: Math.max(1, Math.round(bp.count || action.bpCount || 1)) }));
     const trace = action.trace;
@@ -1785,6 +2359,9 @@ function executeRun(action) {
     }
     let hit = null;
     let hitEvent = null;
+    // Cadence réelle (mode interface) : point de départ et prochaine respiration.
+    const paceStart = Date.now();
+    let nextPaceT = startTStates + PACING_SLICE_TICKS;
     for (;;) {
         if (pendingEvent) {
             const evBp = pendingEvent.bp;
@@ -1830,6 +2407,21 @@ function executeRun(action) {
         replayTick();
         CPU_Z80.exec();
         instructionCount++;
+        if (interfacePacing.enabled && Emulator_Core.tStates >= nextPaceT) {
+            const emulatedMs = (Emulator_Core.tStates - startTStates) / (TICKS_PER_SECOND / 1000);
+            const wait = paceStart + emulatedMs - Date.now();
+            if (wait > 0) await sleepMs(wait);
+            nextPaceT = Emulator_Core.tStates + PACING_SLICE_TICKS;
+            if (screenActive) {
+                if (Date.now() - lastScreenPush >= 200) await pushScreen({ running: true, message: 'simulation en cours' });
+                const c = await screenHttp('GET', `/__video/control?since=${screenStopSeq}`, null, 400);
+                if (c && c.json && c.json.stopSeq > screenStopSeq) {
+                    screenStopSeq = c.json.stopSeq;
+                    screenAborted = true;
+                    break;
+                }
+            }
+        }
     }
 
     cleanupHooks();
@@ -2797,7 +3389,7 @@ function pngChunk(type, data) {
     return Buffer.concat([len, t, data, crc]);
 }
 
-function writePNG(file, w, h, rgb) {
+function buildPNG(w, h, rgb) {
     const ihdr = Buffer.alloc(13);
     ihdr.writeUInt32BE(w, 0);
     ihdr.writeUInt32BE(h, 4);
@@ -2810,12 +3402,16 @@ function writePNG(file, w, h, rgb) {
         raw[o] = 0; // filtre None
         rgb.copy(raw, o + 1, y * w * 3, (y + 1) * w * 3);
     }
-    const png = Buffer.concat([
+    return Buffer.concat([
         Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
         pngChunk('IHDR', ihdr),
         pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
         pngChunk('IEND', Buffer.alloc(0)),
     ]);
+}
+
+function writePNG(file, w, h, rgb) {
+    const png = buildPNG(w, h, rgb);
     fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
     fs.writeFileSync(file, png);
 }
@@ -3457,8 +4053,17 @@ if (loadedState) {
 } else if (stateFilePath) {
     log(`[cpc] nouvelle machine : ${fileOpts.path} — CPC ${bootConfig.machine === 'plus' ? '+' : '6128'}`);
 }
+interfaceEngineReady = true;
+screenActive = !!(await screenDaemonStatus());
+if (screenActive) {
+    const c = await screenHttp('GET', '/__video/control', null, 400);
+    if (c && c.json && Number.isFinite(c.json.stopSeq)) screenStopSeq = c.json.stopSeq;
+    await pushScreen({ message: 'prêt' });
+}
+interfacePacing.enabled = !!interfaceHandle || screenActive;
 
 for (const action of actions) {
+    if (screenAborted) break;
     switch (action.type) {
         case 'dsk': {
             if (!stateFilePath) break; // en mode ponctuel, la disquette est déjà insérée au démarrage
@@ -3612,7 +4217,11 @@ for (const action of actions) {
             break;
 
         case 'run':
-            executeRun(action);
+            await executeRun(action);
+            if (screenAborted) {
+                log('[screen] simulation arrêtée (F5) — commande interrompue');
+                break;
+            }
             break;
 
         case 'step': {
@@ -3704,6 +4313,25 @@ for (const action of actions) {
             dumpState();
             break;
 
+        case 'screenOn': {
+            screenActive = await startScreenDaemon();
+            if (!screenActive) fail(`sortie vidéo : serveur local non démarré (port ${screenOpts.port})`);
+            interfacePacing.enabled = true;
+            const st = await screenDaemonStatus();
+            if (st && st.viewer) screenWindowOpened = true; // une fenêtre suit déjà
+            openScreenWindow();
+            await pushScreen({ message: 'sortie vidéo active' });
+            log(`[screen] sortie vidéo active sur http://127.0.0.1:${screenOpts.port}/`);
+            break;
+        }
+
+        case 'screenOff': {
+            const r = await screenHttp('POST', '/__video/shutdown', '{}', 800);
+            screenActive = false;
+            log(r ? '[screen] sortie vidéo arrêtée' : '[screen] aucune sortie vidéo active');
+            break;
+        }
+
         case 'screenHash': {
             const info = screenHashInfo();
             if (jsonMode) out(JSON.stringify({ type: 'screenHash', ...info }));
@@ -3769,12 +4397,24 @@ for (const action of actions) {
             break;
         }
     }
+    if (screenActive && !jsonMode) {
+        await pushScreen({ message: screenAborted ? 'simulation arrêtée (F5)' : 'prêt' });
+    }
 }
 
 if (stateFilePath && !fileOpts.noSave) {
     saveStateFile(stateFilePath, captureState(bootConfig));
     const t = Emulator_Core.tStates;
     log(`[cpc] état enregistré : ${fileOpts.path} — ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`);
+}
+
+if (screenActive) {
+    await pushScreen({ message: screenAborted ? 'simulation arrêtée (F5)' : 'prêt' });
+}
+
+if (interfaceHandle) {
+    interfaceFinished = true;
+    await interfaceHandle.waitClosed;
 }
 
 if (breakpointMissed) process.exitCode = 2;
