@@ -179,6 +179,7 @@ SRC/
 ├── libs/             # Third-party dependencies (inflate, JSZip)
 └── ui/               # Pages and integration (cpc-blank, debugger, play, embed-float, i18n)
 examples/cpc-minimal.html   # minimal page, reference <script> list
+examples/wonder-boy-*.cmd   # record a game / replay it (Windows)
 scripts/sync-site.mjs       # SRC/ → site/js/ (website mirror)
 ROM/                        # Amstrad ROMs (firmware, BASIC, AMSDOS, CPC+) — see ROM/README.md
 ```
@@ -292,10 +293,121 @@ The ROMs in this folder are included in the repository under Amstrad's permissio
 
 ## 🛠️ Node.js usage — without a browser
 
-For cataloguing or command-line tools, the parsers can be used outside the engine: no ROM, no
-canvas and no audio are needed to read a `.DSK`, `.SNA` or `.CPR`. These modules are classic
-scripts (they declare a global, without `export`): they are not imported, they are evaluated
-(`vm.runInThisContext` with a `filename`).
+The whole engine runs in Node: no browser, no canvas, no WebAudio, no build step and no
+dependency to install. `cpc-pilote.mjs` loads the same files as the website (`SRC/`, or `js/`
+when it exists) and drives them from the terminal. This is the mode for workshop scripts,
+servers and continuous integration (GitHub Actions), where there is no screen.
+
+The driver does three things:
+
+- **catalogue**: read a `.DSK` without starting a game;
+- **capture**: write the picture of a game after N seconds, as a PNG;
+- **check**: replay a recorded game and compare the screen CRC32.
+
+The parsers can also be used outside the engine: no ROM, no canvas and no audio are needed to
+read a `.DSK`, `.SNA` or `.CPR`. These modules are classic scripts (they declare a global,
+without `export`): they are not imported, they are evaluated (`vm.runInThisContext` with a
+`filename`).
+
+### Read a disk, without starting a game
+
+```bash
+node cpc-pilote.mjs --dsk DSK/WONDER.DSK --dsk-list
+```
+
+```text
+[dsk-list] lecteur A (WONDER.DSK) : 4 fichier(s)
+  WONDER.BAS      768 octets
+  WONDER0.BIN   11264 octets
+  WONDER1.BIN   37888 octets
+  WONDER2.BIN   12544 octets
+```
+
+The driver messages are in French; here they mean “drive A (WONDER.DSK): 4 files”, then one
+line per file with its size. Even without a display the machine boots fully: ROM, BASIC,
+AMSDOS, floppy controller, then the disk goes into drive A.
+
+### A game in one command: disk, key, wait, capture
+
+```bash
+node cpc-pilote.mjs --dsk DSK/WONDER.DSK --type 'RUN"WONDER\n' --wait 20 --screenshot screen.png
+```
+
+`--screenshot` writes a 768×272 PNG (`screen.ppm` when the requested extension is `.ppm`).
+The CLI follows real time: `--wait 20` lasts about 20 seconds. For long work, split the run
+into several commands and keep the machine in a `--cpc` file.
+
+```bash
+# A virtual CPC kept in a file from one command to the next
+node cpc-pilote.mjs --cpc game.cpc --new --dsk DSK/PHX.DSK
+node cpc-pilote.mjs --cpc game.cpc --type 'RUN"PHX.\r' --wait 10
+node cpc-pilote.mjs --cpc game.cpc --bp-pc BE35 --run --dump
+```
+
+Each command reloads the state, applies its options in the order written, then writes the state
+back: the machine continues exactly where the previous command left it.
+
+### A game in a JSON scenario
+
+The driver can open a minimal video window (Chrome or Edge) that takes the keyboard: arrows,
+letters, digits, Ctrl, Alt, Shift. Play by hand, then **F5** stops the simulation and
+`--scenario-save FILE` writes the game to a **scenario** file. That file holds only the
+keys, no machine state: the start-up options already passed become `presteps`, and each key
+is dated by its frame. `--scenario FILE` then replays the game from a switched-off CPC, with
+nothing to type. (`--replay-save` keeps the old `js-cpc-replay` format, dated in T-states,
+which `--replay` reads.)
+The window also plays the CPC sound: **F6** mutes and unmutes it, and the sound stops
+by itself when the simulation stops or pauses.
+
+To replay a game from a switched-off CPC, describe the whole start-up in a
+**scenario** `js-cpc-scenario`: a readable JSON, editable by hand, that a program can also
+write to test a game or a demo. It has two parts: `presteps` for the start-up, `steps` for the
+keys dated in frames.
+
+```json
+{
+  "format": "js-cpc-scenario",
+  "version": 2,
+  "note": "Keys played by hand, line:column",
+  "presteps": [
+    ["--dsk", "DSK/WONDER.DSK"],
+    ["--type", "RUN\"WONDER\n"],
+    ["--wait", "20"]
+  ],
+  "steps": [
+    [1012, "keydown", "Digit1"],
+    [1028, "keyup", "Digit1"],
+    [1228, "keydown", "9:3"]
+  ],
+  "after": 1504
+}
+```
+
+- `presteps`: command-line options, run first.
+- `steps`: `[FRAME, "keydown"|"keyup", "LINE:COLUMN"]`. Frame 0 is the start of the scenario;
+  `FRAME` also accepts `"frame1200"`. `LINE:COLUMN` is the raw CPC keyboard position (line
+  0-9, column 0-7); a key name (`Digit1`, `SPACE`, `FIRE1`…) also works.
+- `after`: the frames run after the last key (optional).
+
+```bash
+node cpc-pilote.mjs --scenario wonder-niveau1.json --screen-hash
+# [screen-hash] CRC32=96E840BC · écran non vide (768x272)
+```
+
+The keys are dated in frames, as when you play in the video window: there is no launch command
+to remember, and the same scenario always gives the same CRC32. So it is a regression test:
+change the engine, run it again, compare the hash.
+
+`wonder-niveau1.json` is the complete example: 3 presteps and 312 key steps for round 1 of Wonder
+Boy, with no snapshot. The short form still works: `steps` then holds flat options
+(`["--wait", "20"]`, `["--key", "Digit1:300"]`).
+
+Two ready-to-run launchers (Windows):
+[`examples/wonder-boy-enregistrer.cmd`](examples/wonder-boy-enregistrer.cmd) records the keys,
+and [`examples/wonder-boy-rejouer.cmd`](examples/wonder-boy-rejouer.cmd) replays the scenario.
+On Linux or macOS, use the `node` lines above. The recorder only loads the disk: type
+`RUN"WONDER`, Enter and `1` yourself in the window, and those keys are recorded like the
+others. The replay types them again, so nothing is pressed twice.
 
 ### Development and debugging — the `cpc-pilote.mjs` command-line driver
 
@@ -341,15 +453,9 @@ The driver looks for the engine in `js/` if present (website), otherwise in `SRC
 repository). It reads ROMs from `ROM/` at the repository root, where they are already
 provided.
 
-```bash
-# Single line: disk, typed command, wait, screenshot
-node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\r' --wait 10 --screenshot screen.ppm
-
-# A virtual CPC kept in a file from one command to the next
-node cpc-pilote.mjs --cpc game.cpc --new --dsk DSK/PHX.DSK
-node cpc-pilote.mjs --cpc game.cpc --type 'RUN"PHX.\r' --wait 10
-node cpc-pilote.mjs --cpc game.cpc --bp-pc BE35 --run --dump
-```
+With `--json`, every action writes one JSON line instead of text, ready for a script to read;
+`--screen-hash` is meant for CI tests, and the exit code is `2` when a `--run` with a
+breakpoint reaches `--timeout` without hitting it.
 
 Full reference (breakpoints, memory, ASIC, sprites, YM/WAV audio, snapshots, disk creation…):
 `node cpc-pilote.mjs --help`.

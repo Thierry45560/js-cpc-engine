@@ -1001,6 +1001,8 @@ const Input_Replay = {
     _lastT: 0,
     _next: 0,
     _replayStartT: 0,
+    frames: [],
+    endFrame: 0,
 
     _notify(message) {
         if (typeof this.onStatus === 'function') {
@@ -1027,6 +1029,10 @@ const Input_Replay = {
         this.duration = 0;
         this.startT = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
         this._lastT = 0;
+        //Numéros de trame vidéo au moment de chaque touche (pour un export de scénario).
+        //Absolus, comme le compteur du pilote : un scénario relit la même partie.
+        this.frames = [];
+        this.endFrame = 0;
         try {
             if (typeof SNA_Parser !== 'undefined' && SNA_Parser && typeof SNA_Parser.saveFile === 'function') {
                 this.snapshot = SNA_Parser.saveFile({ version: 3 });
@@ -1043,6 +1049,8 @@ const Input_Replay = {
             if (dt < this._lastT) dt = this._lastT;
             this._lastT = dt;
             this.events.push([dt, line, bit, pressed ? 1 : 0]);
+            this.frames.push((typeof Video_Hardware !== 'undefined' && Video_Hardware)
+                ? Video_Hardware.frameCounter : 0);
         });
         this.state = 'recording';
         this._notify('Enregistrement des entrées…');
@@ -1054,6 +1062,8 @@ const Input_Replay = {
         CPC_INPUT.keyboard.setInputObserver(null);
         const now = (typeof Emulator_Core !== 'undefined') ? Emulator_Core.tStates : 0;
         this.duration = Math.max(this._lastT, Math.max(0, now - this.startT));
+        this.endFrame = (typeof Video_Hardware !== 'undefined' && Video_Hardware)
+            ? Video_Hardware.frameCounter : 0;
         this.state = 'idle';
         this._notify(`Enregistré : ${(this.duration / 1000000).toFixed(2)} s, ${this.events.length} entrée(s)`);
     },
@@ -1164,6 +1174,8 @@ const Input_Replay = {
             startT: this.startT,
             initialMatrix: Array.from(this.initialMatrix),
             events: this.events.map((e) => [e[0], e[1], e[2], e[3]]),
+            frames: this.frames.slice(0, this.events.length),
+            endFrame: this.endFrame || 0,
             snapshot,
         };
     },
@@ -1196,6 +1208,8 @@ const Input_Replay = {
         if (this.state === 'recording') this.stopRecording();
         if (this.state === 'replaying') this.stopReplay();
         this.events = events;
+        this.frames = [];
+        this.endFrame = 0;
         this.snapshot = snapshot;
         this.initialMatrix = matrix;
         this.duration = Math.max(0, Number(data.duration) || (events.length ? events[events.length - 1][0] : 0));

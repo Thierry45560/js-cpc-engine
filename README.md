@@ -180,6 +180,7 @@ SRC/
 ├── libs/             # Dépendances tierces (inflate, JSZip)
 └── ui/               # Pages et intégration (cpc-blank, debugger, play, embed-float, i18n)
 examples/cpc-minimal.html   # page minimale, liste de référence des <script>
+examples/wonder-boy-*.cmd   # enregistrer une partie / la rejouer (Windows)
 scripts/sync-site.mjs       # SRC/ → site/js/ (miroir du site web)
 ROM/                        # ROMs Amstrad (firmware, BASIC, AMSDOS, CPC+) — voir ROM/README.md
 ```
@@ -291,10 +292,122 @@ et modifie l'état global de dizaines d'objets, qu'un rechargement à chaud lais
 
 ## 🛠️ Usage Node.js — sans navigateur
 
-Pour du catalogage ou des outils en ligne de commande, les parseurs s'extraient du moteur :
-aucune ROM, aucun canvas, aucun audio n'est nécessaire pour lire un `.DSK`, un `.SNA` ou un
-`.CPR`. Ces modules sont des scripts classiques (ils déclarent un global, sans `export`) :
-ils ne s'importent pas, ils s'évaluent (`vm.runInThisContext` avec un `filename`).
+Le moteur entier tourne dans Node : pas de navigateur, pas de canvas, pas de WebAudio, pas de
+build, aucune dépendance à installer. `cpc-pilote.mjs` charge les mêmes fichiers que le site
+(`SRC/`, ou `js/` s'il existe) et les pilote depuis le terminal. C'est le mode des scripts
+d'atelier, des serveurs et de l'intégration continue (GitHub Actions), là où il n'y a pas
+d'écran.
+
+Le pilote sert à trois choses :
+
+- **cataloguer** : lire un `.DSK` sans lancer de jeu ;
+- **capturer** : produire l'image d'un jeu après N secondes, en PNG ;
+- **vérifier** : rejouer une partie enregistrée et comparer le CRC32 de l'écran.
+
+Les parseurs s'extraient aussi du moteur : aucune ROM, aucun canvas, aucun audio n'est
+nécessaire pour lire un `.DSK`, un `.SNA` ou un `.CPR`. Ces modules sont des scripts
+classiques (ils déclarent un global, sans `export`) : ils ne s'importent pas, ils s'évaluent
+(`vm.runInThisContext` avec un `filename`).
+
+### Lire une disquette, sans lancer de jeu
+
+```bash
+node cpc-pilote.mjs --dsk DSK/WONDER.DSK --dsk-list
+```
+
+```text
+[dsk-list] lecteur A (WONDER.DSK) : 4 fichier(s)
+  WONDER.BAS      768 octets
+  WONDER0.BIN   11264 octets
+  WONDER1.BIN   37888 octets
+  WONDER2.BIN   12544 octets
+```
+
+Même sans affichage, la machine démarre complètement : ROM, BASIC, AMSDOS, contrôleur de
+disquette, puis la disquette est insérée dans le lecteur A.
+
+### Un jeu en une commande : disquette, touche, attente, capture
+
+```bash
+node cpc-pilote.mjs --dsk DSK/WONDER.DSK --type 'RUN"WONDER\n' --wait 20 --screenshot ecran.png
+```
+
+`--screenshot` écrit un PNG de 768×272 (`ecran.ppm` si l'extension demandée est `.ppm`).
+Le mode CLI suit le temps réel : `--wait 20` dure environ 20 secondes. Pour un travail long,
+découpez la partie en plusieurs commandes et gardez la machine dans un fichier `--cpc`.
+
+```bash
+# Un CPC virtuel conservé dans un fichier d'une commande à l'autre
+node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
+node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\r' --wait 10
+node cpc-pilote.mjs --cpc jeu.cpc --bp-pc BE35 --run --dump
+```
+
+Chaque commande relit l'état, applique ses options dans l'ordre écrit, puis réécrit l'état :
+la machine continue exactement là où la commande précédente l'a laissée.
+
+### Une partie dans un scénario JSON
+
+Le pilote peut ouvrir une fenêtre vidéo minimale (Chrome ou Edge) qui reçoit le clavier :
+flèches, lettres, chiffres, Ctrl, Alt, Shift. On joue à la main, puis **F5** arrête la
+simulation et `--scenario-save FICHIER` écrit la partie dans un fichier **scénario**. Ce
+fichier ne garde que les touches, aucun état de machine : les options de démarrage déjà
+passées deviennent `presteps`, chaque touche est datée par sa trame. `--scenario FICHIER`
+rejoue alors la partie depuis un CPC éteint, sans rien retaper. (`--replay-save` garde
+l'ancien format `js-cpc-replay`, daté en T-states, que `--replay` relit.)
+La fenêtre joue aussi le son du CPC : **F6** coupe et remet le son, qui se coupe seul quand
+la simulation s'arrête ou se met en pause.
+
+Pour rejouer une partie depuis un CPC éteint, on décrit toute la mise en route dans un
+**scénario** `js-cpc-scenario` : un JSON lisible, modifiable à la main, qu'un programme peut
+aussi écrire pour tester un jeu ou une démo. Il a deux parties : `presteps` pour la mise en
+route, `steps` pour les touches datées en trames.
+
+```json
+{
+  "format": "js-cpc-scenario",
+  "version": 2,
+  "note": "Touches jouées à la main, ligne:colonne",
+  "presteps": [
+    ["--dsk", "DSK/WONDER.DSK"],
+    ["--type", "RUN\"WONDER\n"],
+    ["--wait", "20"]
+  ],
+  "steps": [
+    [1012, "keydown", "Digit1"],
+    [1028, "keyup", "Digit1"],
+    [1228, "keydown", "9:3"]
+  ],
+  "after": 1504
+}
+```
+
+- `presteps` : des options de la ligne de commande, exécutées d'abord.
+- `steps` : `[TRAME, "keydown"|"keyup", "LIGNE:COLONNE"]`. La trame 0 est le début du
+  scénario ; `TRAME` accepte aussi `"frame1200"`. `LIGNE:COLONNE` est la position brute du
+  clavier CPC (ligne 0-9, colonne 0-7) ; un nom de touche (`Digit1`, `SPACE`, `FIRE1`…)
+  marche aussi.
+- `after` : les trames jouées après la dernière touche (facultatif).
+
+```bash
+node cpc-pilote.mjs --scenario wonder-niveau1.json --screen-hash
+# [screen-hash] CRC32=96E840BC · écran non vide (768x272)
+```
+
+Les touches sont datées en trames, comme quand on joue dans la fenêtre vidéo : aucune commande
+de lancement à retenir, et le même scénario redonne toujours le même CRC32. C'est donc un test
+de non-régression : changez le moteur, relancez, comparez le hash.
+
+`wonder-niveau1.json` est l'exemple complet : 3 presteps et 312 étapes de touches pour la manche 1 de
+Wonder Boy, sans snapshot. La forme courte reste acceptée : `steps` contient alors des options
+à plat (`["--wait", "20"]`, `["--key", "Digit1:300"]`).
+
+Deux lanceurs prêts à l'emploi (Windows) :
+[`examples/wonder-boy-enregistrer.cmd`](examples/wonder-boy-enregistrer.cmd) pour capturer les
+touches et [`examples/wonder-boy-rejouer.cmd`](examples/wonder-boy-rejouer.cmd) pour rejouer le
+scénario. Sur Linux ou macOS, ce sont les lignes `node` ci-dessus. L'enregistreur ne charge que
+la disquette : tapez vous-même `RUN"WONDER`, Entrée puis `1` dans la fenêtre, et ces touches sont
+enregistrées avec les autres. Le rejeu les refait, donc rien n'est tapé deux fois.
 
 ### Développement et débogage — pilote en ligne de commande `cpc-pilote.mjs`
 
@@ -341,15 +454,9 @@ réécrit — découpez le travail en commandes plus courtes pour le conserver.
 Le pilote cherche le moteur dans `js/` s'il existe (site), sinon dans `SRC/` (ce dépôt).
 Il lit les ROMs dans `ROM/` à la racine, où elles sont déjà fournies dans ce dépôt.
 
-```bash
-# Une seule ligne : disquette, commande tapée, attente, capture
-node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\r' --wait 10 --screenshot ecran.ppm
-
-# Un CPC virtuel conservé dans un fichier d'une commande à l'autre
-node cpc-pilote.mjs --cpc jeu.cpc --new --dsk DSK/PHX.DSK
-node cpc-pilote.mjs --cpc jeu.cpc --type 'RUN"PHX.\r' --wait 10
-node cpc-pilote.mjs --cpc jeu.cpc --bp-pc BE35 --run --dump
-```
+Avec `--json`, chaque action écrit une ligne JSON au lieu du texte, prête à être lue par un
+script ; `--screen-hash` est prévu pour les tests CI et le code de sortie vaut `2` quand un
+`--run` avec point d'arrêt atteint `--timeout` sans le toucher.
 
 Référence complète (points d'arrêt, mémoire, ASIC, sprites, audio YM/WAV, snapshots,
 création de disquettes…) : `node cpc-pilote.mjs --help`.

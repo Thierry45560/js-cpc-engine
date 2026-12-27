@@ -142,8 +142,17 @@ SORTIE VIDÉO PERSISTANTE (COMME L'ÉCRAN D'UN VRAI CPC)
   output_screen:on|off    même chose en argument direct : node cpc-pilote.mjs output_screen:on
   --screen-port N         port TCP du démon de sortie vidéo (défaut 8788)
   --screen-no-open        n'ouvre pas la fenêtre (affiche l'URL)
-                          Dans la fenêtre, F5 (ou le bouton Arrêter) interrompt la
-                          simulation en cours ; la fenêtre et la sortie vidéo restent actives.
+  La fenêtre vidéo reçoit le clavier : flèches, lettres, chiffres, Ctrl, Alt, Shift.
+  Cliquez dans la fenêtre, jouez, puis F5 pour arrêter ; --scenario-save écrit alors
+  la partie jouée en scénario, rejouable avec --scenario.
+  La fenêtre joue aussi le son du CPC. F6 coupe et remet le son ; le son se coupe
+  seul quand la simulation s'arrête ou se met en pause.
+                          La fenêtre est minimale : seulement l'image, sans barre de menu
+                          ni barre d'adresse ; son titre donne le temps émulé et PC.
+                          Dans la fenêtre, F5 interrompt la simulation en cours ; la
+                          fenêtre et la sortie vidéo restent actives.
+                          L'image est affichée avec une hauteur doublée (pixels du CPC
+                          rectangulaires) : un écran de 768x272 occupe 768x544 à l'écran.
 
 TEMPS ÉMULÉ ET EXÉCUTION
   --wait SECONDES         avance de SECONDES secondes émulées, de façon déterministe ; les
@@ -165,12 +174,35 @@ CLAVIER ET JOYSTICK
   --type TEXTE            met TEXTE en file de saisie clavier (AutoType) ; \\r = Entrée,
                           \\n = nouvelle ligne, \\\\ = antislash ; tapé pendant les --wait
   --enter                 appuie sur Entrée (équivaut à --type '\\r')
-  --key NOM[:MS]          appuie sur NOM pendant MS millisecondes émulées (défaut 100)
+  --key NOM[:MS]          appuie sur NOM pendant MS millisecondes émulées (défaut 100) ;
+                          attend la fin d'un --type précédent avant d'appuyer
   --keydown NOM           maintient NOM enfoncé
   --keyup NOM             relâche NOM
   Noms de touches : noms KeyboardEvent.code (KeyA, Digit1, Enter, F1, Numpad8…) ou alias
   UP, DOWN, LEFT, RIGHT, SPACE, ENTER, ESC, TAB, BACKSPACE, DEL, COPY, FIRE1 (Ctrl),
   FIRE2 (Alt), SHIFT ; ou position brute de la matrice LINE:BIT (ex. 9:4).
+
+SCÉNARIO JSON (format js-cpc-scenario, lisible et modifiable à la main)
+  --scenario FICHIER      exécute le fichier, dans l'ordre, à cet endroit de la ligne de
+                          commande. Le fichier décrit toute la mise en route.
+  Forme conseillée : mise en route puis touches par trame :
+    {"format":"js-cpc-scenario","version":2,
+     "note":"Touches jouées à la main, ligne:colonne",
+     "presteps":[["--dsk","DSK/WONDER.DSK"],["--type","RUN\\"WONDER\\n"],
+                ["--wait","20"]],
+     "steps":[[1001,"keydown","9:0"],[1060,"keyup","9:0"]]}
+  presteps  options CLI exécutées d'abord (--dsk, --type, --wait…), comme une ligne de
+            commande ; une étape est un tableau d'arguments ou une chaîne seule.
+  steps     [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"] : la trame 0 est le début du
+            scénario ; TRAME accepte aussi "frame1200". LIGNE:COLONNE est la position
+            brute du clavier CPC (ligne 0-9, colonne = bit 0-7) ; un nom de touche
+            (KeyA, SPACE, FIRE1…) est aussi accepté.
+  after     trames à exécuter après la dernière touche (facultatif, pour voir la fin).
+  Forme simple, sans trame : "steps":[["--dsk","DSK/WONDER.DSK"],["--wait","20"],
+  ["--key","Digit1:300"]] — les options sont exécutées telles quelles.
+  Aucun snapshot : la machine démarre à froid et le résultat est déterministe. Un programme
+  peut écrire ce JSON pour tester un jeu ou une démo. Les chemins sont relatifs au dossier
+  courant. Un scénario ne peut pas en charger un autre.
 
 REPLAY CLAVIER (format js-cpc-replay de l'interface)
   --replay FICHIER        charge un replay clavier JSON puis le rejoue immédiatement
@@ -178,11 +210,18 @@ REPLAY CLAVIER (format js-cpc-replay de l'interface)
   --replay-play           rejoue le replay chargé (restaure le snapshot de départ s'il existe)
   --replay-stop           arrête l'enregistrement ou la relecture en cours
   --replay-record         démarre l'enregistrement des transitions clavier/joystick
-  --replay-save FICHIER   arrête l'enregistrement et l'écrit en JSON
+  --replay-save FICHIER   arrête l'enregistrement et l'écrit en JSON (touches seulement,
+                          sans snapshot : l'état de départ vient de la machine courante)
   --replay-info           affiche l'état du replay courant (état, durée, événements)
+  --scenario-save FICHIER arrête l'enregistrement et l'écrit en scénario js-cpc-scenario :
+                          chaque touche est datée par sa trame, les options de démarrage
+                          déjà passées deviennent les « presteps ». Le fichier se rejoue
+                          depuis un CPC éteint avec --scenario.
   Les actions --wait, --run, --ticks, --frames et --step injectent les événements aux
-  T-states enregistrés. Un replay issu de l'interface contient son snapshot de départ :
-  --replay/--replay-play le restaure avant la relecture.
+  T-states enregistrés. Un replay venu de l'interface (bouton Replay) contient son snapshot
+  de départ : --replay/--replay-play le restaure avant la relecture. Un replay écrit par
+  --replay-save n'en a plus : pour rejouer une partie depuis un CPC éteint, utilisez
+  --scenario-save (scénario) ou décrivez un scénario à la main (--scenario).
 
 DÉBOGAGE ET INSPECTION
   --dump                  état complet : Z80 (registres alternés, I/R/IM/IFF), pile, CRTC,
@@ -346,10 +385,20 @@ EXEMPLES
   node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 5 --interface canvas --port 8777
   node cpc-pilote.mjs --cpc jeu.cpc --wait 3 --ui webgpu
 
-  # Replay clavier : enregistrer une séquence puis la rejouer
-  node cpc-pilote.mjs --dsk DSK/PHX.DSK --replay-record --type 'RUN"PHX.\\r' --wait 3 \\
-       --key Space:300 --replay-save partie.json
-  node cpc-pilote.mjs --replay partie.json --wait 8 --screenshot apres.png`;
+  # Replay clavier : enregistrer une partie puis la rejouer depuis un CPC éteint
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --type 'RUN"PHX.\\r' --wait 3 \\
+       --replay-record --key Space:300 --wait 5 --scenario-save partie.json
+  node cpc-pilote.mjs --scenario partie.json --wait 8 --screenshot apres.png
+
+  # Ancien format js-cpc-replay (touches datées en T-states, sans trame)
+  node cpc-pilote.mjs --dsk DSK/PHX.DSK --replay-record --wait 3 --key Space:300 \\
+       --replay-save partie-replay.json
+  node cpc-pilote.mjs --replay partie-replay.json --wait 8
+
+  # Scénario JSON : tout le lancement dans le fichier (aucune commande à retenir)
+  node cpc-pilote.mjs --scenario wonder-niveau1.json
+  node cpc-pilote.mjs --scenario scenario.json --screenshot fin.png
+  node cpc-pilote.mjs --scenario scenario.json --screen-hash   # test de non-régression`;
 
 if (args.length === 0 || args.includes('--help') || args.includes('-h')
     || (args.length === 2 && args[0] === '--cpc' && args[1].toLowerCase() === 'help')) {
@@ -385,6 +434,7 @@ let interfaceFrameCache = { crc: -1, seq: 0, png: null };
 // que l'image finale au lieu du déroulement du jeu.
 const interfacePacing = { enabled: false };
 const PACING_SLICE_TICKS = 20_000; // 20 ms émulées entre deux respirations
+const SCREEN_PUSH_MS = 60; // intervalle minimal entre deux envois d'image à la fenêtre
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const VIEWER_HTML = String.raw`<!DOCTYPE html>
@@ -394,30 +444,41 @@ const VIEWER_HTML = String.raw`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>JS-CPC — sortie vidéo</title>
 <style>
-html, body { margin: 0; height: 100%; background: #0d0d0d; color: #ddd; font-family: Consolas, monospace; }
-body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 12px; box-sizing: border-box; }
-header { display: flex; gap: 16px; align-items: center; justify-content: space-between; width: min(100%, 768px); font-size: 12px; }
-#status { color: #8ecfff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#screen { width: min(100%, 768px); height: auto; image-rendering: pixelated; background: #000; border: 1px solid #333; box-shadow: 0 0 24px rgba(0, 120, 255, .15); }
-#stop { font: inherit; font-size: 12px; color: #ddd; background: #262626; border: 1px solid #444; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
-#stop:hover { background: #333; border-color: #666; }
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+body { display: flex; align-items: center; justify-content: center; }
+/* Fenetre minimale : uniquement l'image, sans barre ni texte. */
+#screen { display: block; width: auto; height: auto; max-width: 100vw; max-height: 100vh; image-rendering: pixelated; background: #000; }
 </style>
 </head>
 <body>
-<header><span>JS-CPC — sortie vidéo</span><span id="status">Chargement…</span><button id="stop" title="Arrête la simulation en cours sans fermer la fenêtre">Arrêter (F5)</button></header>
-<canvas id="screen" width="768" height="272"></canvas>
+<canvas id="screen" width="768" height="544"></canvas>
 <script>
 (function () {
   var params = new URLSearchParams(location.search);
   var mode = (params.get("renderer") || "auto").toLowerCase();
   var canvas = document.getElementById("screen");
-  var statusEl = document.getElementById("status");
   var renderer = null;
+
+  // Les pixels du CPC sont deux fois plus hauts que larges : la fenetre affiche
+  // l'image d'origine avec une hauteur doublee (768x272 devient 768x544).
+  function fitCanvas(bitmap) {
+    var w = bitmap.width, h = bitmap.height * 2;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
 
   function createCanvas2D() {
     var ctx = canvas.getContext("2d");
-    ctx.imageSmoothingEnabled = false;
-    return { kind: "Canvas 2D", draw: function (bitmap) { ctx.drawImage(bitmap, 0, 0); } };
+    return {
+      kind: "Canvas 2D",
+      draw: function (bitmap) {
+        fitCanvas(bitmap);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      }
+    };
   }
 
   async function createWebGPU() {
@@ -429,11 +490,6 @@ header { display: flex; gap: 16px; align-items: center; justify-content: space-b
     if (!context) return null;
     var format = navigator.gpu.getPreferredCanvasFormat();
     context.configure({ device: device, format: format, alphaMode: "opaque" });
-    var tex = device.createTexture({
-      size: [canvas.width, canvas.height, 1],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
-    });
     var sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
     var code =
       "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n" +
@@ -452,14 +508,30 @@ header { display: flex; gap: 16px; align-items: center; justify-content: space-b
       fragment: { module: shader, entryPoint: "fs", targets: [{ format: format }] },
       primitive: { topology: "triangle-list" }
     });
-    var bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: sampler }, { binding: 1, resource: tex.createView() }]
-    });
+    // La texture garde la taille native de l'image ; le triangle plein ecran
+    // l'etire sur toute la toile, donc sur la hauteur doublee.
+    var tex = null, texW = 0, texH = 0, bindGroup = null;
+    function ensureTexture(w, h) {
+      if (tex && texW === w && texH === h) return;
+      if (tex) tex.destroy();
+      tex = device.createTexture({
+        size: [w, h, 1],
+        format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+      });
+      texW = w; texH = h;
+      bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: sampler }, { binding: 1, resource: tex.createView() }]
+      });
+    }
     return {
       kind: "WebGPU",
       draw: function (bitmap) {
-        device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [canvas.width, canvas.height]);
+        var w = bitmap.width, h = bitmap.height;
+        fitCanvas(bitmap);
+        ensureTexture(w, h);
+        device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: tex }, [w, h]);
         var encoder = device.createCommandEncoder();
         var pass = encoder.beginRenderPass({ colorAttachments: [{
           view: context.getCurrentTexture().createView(),
@@ -481,6 +553,96 @@ header { display: flex; gap: 16px; align-items: center; justify-content: space-b
     renderer = createCanvas2D();
   }
 
+  // -- Son ---------------------------------------------------------------
+  // Le pilote envoie des morceaux PCM signés 16 bits, deux canaux. La fenêtre
+  // les joue avec 120 ms d'avance pour absorber les à-coups du serveur local.
+  var audio = {
+    ctx: null, gain: null, rate: 44100, since: -1, next: 0,
+    muted: false, lastChunkAt: 0, sources: []
+  };
+
+  // Chrome n'autorise le son qu'après un clic : la fenêtre en a déjà besoin
+  // pour recevoir le clavier, le même clic sert donc à activer le son.
+  function startAudio() {
+    if (audio.ctx) {
+      if (audio.ctx.state === "suspended") audio.ctx.resume();
+      return;
+    }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try { audio.ctx = new AC(); } catch (e) { return; }
+    audio.gain = audio.ctx.createGain();
+    audio.gain.gain.value = audio.muted ? 0 : 1;
+    audio.gain.connect(audio.ctx.destination);
+    if (audio.ctx.state === "suspended") audio.ctx.resume();
+  }
+
+  // Coupe nette : arrête les morceaux déjà programmés (note tenue, jeu en pause).
+  function cutAudio() {
+    for (var i = 0; i < audio.sources.length; i++) {
+      try { audio.sources[i].stop(); } catch (e) {}
+    }
+    audio.sources.length = 0;
+    audio.next = 0;
+    audio.lastChunkAt = 0;
+  }
+
+  function toggleMute() {
+    audio.muted = !audio.muted;
+    if (audio.muted) cutAudio();
+    if (audio.gain) audio.gain.gain.value = audio.muted ? 0 : 1;
+    if (audio.ctx && !audio.muted) audio.ctx.resume();
+  }
+
+  function playChunk(buffer, rate) {
+    var frames = buffer.byteLength >> 2;   // 2 octets x 2 canaux
+    if (!frames || !audio.ctx) return;
+    var pcm = new Int16Array(buffer, 0, frames * 2);
+    var ab = audio.ctx.createBuffer(2, frames, rate);
+    var left = ab.getChannelData(0), right = ab.getChannelData(1);
+    for (var i = 0; i < frames; i++) {
+      left[i] = pcm[i * 2] / 32768;
+      right[i] = pcm[i * 2 + 1] / 32768;
+    }
+    var src = audio.ctx.createBufferSource();
+    src.buffer = ab;
+    src.connect(audio.gain);
+    var now = audio.ctx.currentTime;
+    var start = audio.next > now ? audio.next : now + 0.12;
+    if (start > now + 0.6) start = now + 0.12;   // retard accumulé : on se recale
+    audio.next = start + ab.duration;
+    src.start(start);
+    src.onended = function () {
+      var i = audio.sources.indexOf(src);
+      if (i >= 0) audio.sources.splice(i, 1);
+    };
+    audio.sources.push(src);
+    audio.lastChunkAt = Date.now();
+  }
+
+  async function pollAudio() {
+    if (audio.ctx) {
+      try {
+        var res = await fetch("/__video/audio.pcm?since=" + audio.since, { cache: "no-store" });
+        if (res.status === 200) {
+          var seq = Number(res.headers.get("X-Audio-Seq"));
+          var rate = Number(res.headers.get("X-Audio-Rate")) || 44100;
+          var buf = await res.arrayBuffer();
+          if (seq > audio.since) audio.since = seq;
+          audio.rate = rate;
+          if (!audio.muted) playChunk(buf, rate);
+        }
+      } catch (e) {}
+    }
+    setTimeout(pollAudio, 60);
+  }
+
+  // Plus de son pendant 400 ms : la simulation est arrêtée ou en pause, on coupe
+  // pour ne pas laisser une note tenue sonner indéfiniment.
+  setInterval(function () {
+    if (audio.ctx && audio.sources.length && audio.lastChunkAt && Date.now() - audio.lastChunkAt > 400) cutAudio();
+  }, 100);
+
   var since = -1;
   async function pollFrames() {
     try {
@@ -494,22 +656,19 @@ header { display: flex; gap: 16px; align-items: center; justify-content: space-b
         if (bitmap.close) bitmap.close();
       }
     } catch (e) {}
-    setTimeout(pollFrames, 80);
+    setTimeout(pollFrames, 33);
   }
 
   async function pollStatus() {
     try {
       var res = await fetch("/__video/status", { cache: "no-store" });
       var s = await res.json();
-      if (!s.ready) {
-        statusEl.textContent = s.message || "En attente de commande…";
-      } else {
-        statusEl.textContent = (renderer ? renderer.kind + " · " : "")
-          + "T=" + Number(s.seconds).toFixed(3) + " s · PC=" + s.pc
-          + (s.message ? " · " + s.message : (s.finished ? " · terminé — fermez la fenêtre" : ""));
-      }
+      document.title = (!s.ready
+        ? (s.message || "En attente de commande…")
+        : "JS-CPC · T=" + Number(s.seconds).toFixed(2) + " s · PC=" + s.pc)
+        + (audio.muted ? " · son coupé" : "");
     } catch (e) {
-      statusEl.textContent = "Serveur arrêté";
+      document.title = "JS-CPC · serveur arrêté";
     }
   }
 
@@ -520,19 +679,51 @@ header { display: flex; gap: 16px; align-items: center; justify-content: space-b
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "stop" })
       });
-      statusEl.textContent = "Arrêt demandé…";
+      document.title = "JS-CPC · arrêt demandé…";
+      cutAudio();
     } catch (e) {}
   }
 
-  document.getElementById("stop").addEventListener("click", stopSimulation);
+  // Touches du CPC envoyées au CLI : flèches, lettres, chiffres, Ctrl/Alt/Shift…
+  var GAME_KEY = /^(Arrow|Key|Digit|Numpad|Control|Shift|Alt|Space$|Enter$|Tab$|Escape$|Backspace$)/;
+  function sendKey(code, down) {
+    fetch("/__video/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "key", key: code, down: down })
+    }).catch(function () {});
+  }
+  function releaseAll() {
+    for (var i = 0; i < pressed.length; i++) sendKey(pressed[i], false);
+    pressed.length = 0;
+  }
+  var pressed = [];
   document.addEventListener("keydown", function (ev) {
-    if (ev.key === "F5") { ev.preventDefault(); stopSimulation(); }
+    if (ev.key === "F5") { ev.preventDefault(); stopSimulation(); return; }
+    if (ev.key === "F6") { ev.preventDefault(); toggleMute(); return; }
+    startAudio();
+    if (!GAME_KEY.test(ev.code)) return;
+    ev.preventDefault();
+    if (pressed.indexOf(ev.code) < 0) pressed.push(ev.code);
+    sendKey(ev.code, true);
   });
+  document.addEventListener("keyup", function (ev) {
+    if (!GAME_KEY.test(ev.code)) return;
+    ev.preventDefault();
+    var i = pressed.indexOf(ev.code);
+    if (i >= 0) pressed.splice(i, 1);
+    sendKey(ev.code, false);
+  });
+  window.addEventListener("blur", releaseAll);
+  window.addEventListener("beforeunload", releaseAll);
+
+  document.addEventListener("click", startAudio);
 
   initRenderer().then(function () {
     pollFrames();
+    pollAudio();
     pollStatus();
-    setInterval(pollStatus, 500);
+    setInterval(pollStatus, 1000);
   });
 })();
 </script>
@@ -587,9 +778,10 @@ function openInAppWindow(url) {
     if (!exe) return null;
     let profileDir = null;
     try { profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cpc-interface-')); } catch (e) { /* profil jetable facultatif */ }
+    // Fenetre minimale : juste la toile 768x544 (hauteur doublee) et son cadre.
     const appArgs = [
         `--app=${url}`,
-        '--window-size=1120,860',
+        '--window-size=784,590',
         '--no-first-run',
         '--no-default-browser-check',
         '--disable-features=Translate',
@@ -597,11 +789,13 @@ function openInAppWindow(url) {
     if (profileDir) appArgs.push(`--user-data-dir=${profileDir}`);
     let child;
     try {
-        child = spawn(exe, appArgs, { stdio: 'ignore' });
+        child = spawn(exe, appArgs, { stdio: 'ignore', detached: true });
     } catch (e) {
         if (profileDir) { try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch (e2) { /* ignore */ } }
         return null;
     }
+    // La commande CLI doit rendre la main tout de suite : la fenêtre vit sa vie.
+    if (typeof child.unref === 'function') child.unref();
     const cleanup = () => {
         if (!profileDir) return;
         setTimeout(() => {
@@ -643,6 +837,12 @@ async function runScreenDaemon(port) {
     let png = null;
     let frameSeq = 0;
     let stopSeq = 0;
+    let keySeq = 0;
+    // Son : morceaux PCM 16 bits signés, deux canaux entrelacés (L, R).
+    let audioChunks = []; // { seq, data }
+    let audioSeq = 0;
+    let audioRate = 44100;
+    const keyQueue = []; // touches envoyées par la fenêtre : { seq, key, down }
     let lastViewerAt = 0;
     let status = { ready: false, running: false, message: 'en attente de commande' };
     const server = http.createServer(async (req, res) => {
@@ -656,7 +856,11 @@ async function runScreenDaemon(port) {
             res.writeHead(400); res.end('Bad Request'); return;
         }
         const isGet = req.method === 'GET' || req.method === 'HEAD';
-        if (isGet) lastViewerAt = Date.now();
+        // Seule la fenêtre (page et images) compte comme spectateur : les requêtes
+        // d'état des commandes CLI ne doivent pas faire croire qu'elle est ouverte.
+        if (isGet && (pathname === '/' || pathname === '/index.html' || pathname === '/__video/frame.png')) {
+            lastViewerAt = Date.now();
+        }
         if (pathname === '/' || pathname === '/index.html') {
             const body = Buffer.from(VIEWER_HTML, 'utf8');
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
@@ -688,9 +892,37 @@ async function runScreenDaemon(port) {
             res.end(req.method === 'HEAD' ? undefined : png);
             return;
         }
+        if (pathname === '/__video/audio.pcm') {
+            const since = Number(search.get('since'));
+            const list = Number.isFinite(since) ? audioChunks.filter((c) => c.seq > since) : audioChunks.slice();
+            if (Number.isFinite(since)) {
+                while (audioChunks.length && audioChunks[0].seq <= since) audioChunks.shift();
+            }
+            if (!list.length) {
+                res.writeHead(204, { 'Cache-Control': 'no-store' });
+                res.end();
+                return;
+            }
+            const data = Buffer.concat(list.map((c) => c.data));
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': data.length,
+                'Cache-Control': 'no-store',
+                'X-Audio-Seq': String(list[list.length - 1].seq),
+                'X-Audio-Rate': String(audioRate),
+                'X-Audio-Channels': '2',
+            });
+            res.end(data);
+            return;
+        }
         if (pathname === '/__video/control') {
             if (isGet) {
-                const body = Buffer.from(JSON.stringify({ stopSeq }), 'utf8');
+                const sinceKey = Number(search.get('sinceKey'));
+                const keys = Number.isFinite(sinceKey) ? keyQueue.filter((k) => k.seq > sinceKey) : [];
+                if (Number.isFinite(sinceKey)) {
+                    while (keyQueue.length && keyQueue[0].seq <= sinceKey) keyQueue.shift();
+                }
+                const body = Buffer.from(JSON.stringify({ stopSeq, keySeq, keys }), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
                 res.end(req.method === 'HEAD' ? undefined : body);
                 return;
@@ -700,8 +932,12 @@ async function runScreenDaemon(port) {
                     const raw = await readRequestBody(req, 64 * 1024);
                     const data = raw.length ? JSON.parse(raw.toString('utf8')) : {};
                     if (data && data.action === 'stop') stopSeq++;
+                    if (data && data.action === 'key' && typeof data.key === 'string') {
+                        keyQueue.push({ seq: ++keySeq, key: data.key.slice(0, 40), down: !!data.down });
+                        if (keyQueue.length > 256) keyQueue.splice(0, keyQueue.length - 256);
+                    }
                 } catch (e) { /* corps invalide : ignorer */ }
-                const body = Buffer.from(JSON.stringify({ stopSeq }), 'utf8');
+                const body = Buffer.from(JSON.stringify({ stopSeq, keySeq }), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store' });
                 res.end(body);
                 return;
@@ -714,6 +950,17 @@ async function runScreenDaemon(port) {
                 if (typeof data.png === 'string' && data.png.length > 0) {
                     png = Buffer.from(data.png, 'base64');
                     frameSeq++;
+                }
+                if (typeof data.audio === 'string' && data.audio.length > 0) {
+                    const pcm = Buffer.from(data.audio, 'base64');
+                    const rate = Number(data.audioRate);
+                    if (Number.isFinite(rate) && rate > 0) audioRate = rate;
+                    if (pcm.length >= 4) {
+                        audioChunks.push({ seq: ++audioSeq, data: pcm });
+                        // Le démon ne garde qu'environ deux secondes : une fenêtre
+                        // en retard se recale au lieu de jouer un vieux son.
+                        if (audioChunks.length > 32) audioChunks.splice(0, audioChunks.length - 32);
+                    }
                 }
                 if (data.status && typeof data.status === 'object') status = data.status;
                 const body = Buffer.from(JSON.stringify({ frameSeq }), 'utf8');
@@ -817,14 +1064,62 @@ function openScreenWindow() {
     }
 }
 
+// ---------------------------------------------------------------------------
+//  Son de la fenêtre vidéo : mêmes échantillons que --audio, envoyés au démon
+// ---------------------------------------------------------------------------
+
+const screenAudio = { on: false, samples: [], rate: 44100 };
+
+/** Branche le PSG sur un faux nœud AudioWorklet qui garde les échantillons. */
+function startScreenAudio() {
+    if (screenAudio.on || typeof Audio_Output === 'undefined' || !Audio_Output) return;
+    Audio_Output.isInitialized = true;
+    Audio_Output._smpThr = 1_000_000 / screenAudio.rate;
+    Audio_Output._queue = new Float32Array(Audio_Output._FLUSH_SIZE);
+    Audio_Output._qIdx = 0;
+    Audio_Output._smpAcc = 0;
+    Audio_Output._mixL = Audio_Output._mixR = 0;
+    Audio_Output.stereo = false;
+    Audio_Output.k = typeof Config_Manager.volume === 'number' ? Config_Manager.volume : 0.75;
+    Audio_Output.audioWorkletNode = {
+        port: {
+            postMessage(msg) {
+                if (msg && msg.type === 1 && msg.data) {
+                    for (let i = 0; i < msg.data.length; i++) screenAudio.samples.push(msg.data[i]);
+                }
+            },
+        },
+    };
+    Audio_Output.reset();
+    Config_Manager.soundEnabled = true;
+    screenAudio.on = true;
+}
+
+/** Rend les échantillons accumulés en PCM 16 bits signé, deux canaux entrelacés. */
+function flushScreenAudio() {
+    const src = screenAudio.samples;
+    if (!screenAudio.on || src.length === 0) return null;
+    screenAudio.samples = [];
+    const n = src.length - (src.length % 2);
+    if (n === 0) return null;
+    const buf = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) {
+        const v = Math.max(-1, Math.min(1, src[i]));
+        buf.writeInt16LE(Math.round(v * 32767), i * 2);
+    }
+    return { data: buf, frames: n / 2 };
+}
+
 /** Envoie l'image et l'état courants au démon (no-op sans sortie vidéo). */
 async function pushScreen(extra = {}) {
     if (!screenActive) return;
     const frame = currentFramePng();
     if (!frame) return;
     lastScreenPush = Date.now();
-    await screenHttp('POST', '/__video/push', JSON.stringify({
-        png: frame.png.toString('base64'),
+    // Une image inchangée n'est pas renvoyée : seule la ligne d'état voyage,
+    // ce qui raccourcit l'attente entre une commande et son effet à l'écran.
+    const withFrame = frame.seq !== lastPushedFrameSeq;
+    const body = {
         status: {
             ready: true,
             running: !!extra.running,
@@ -832,7 +1127,16 @@ async function pushScreen(extra = {}) {
             pc: hex(CPU_Z80.regPC),
             message: extra.message || 'prêt',
         },
-    }), 1500);
+    };
+    if (withFrame) body.png = frame.png.toString('base64');
+    const sound = flushScreenAudio();
+    if (sound) {
+        body.audio = sound.data.toString('base64');
+        body.audioRate = screenAudio.rate;
+    }
+    const r = await screenHttp('POST', '/__video/push', JSON.stringify(body), 1500);
+    if (!r) lastPushedFrameSeq = -1; // envoi perdu : renvoyer l'image au prochain coup
+    else if (withFrame) lastPushedFrameSeq = frame.seq;
 }
 
 /** Image PNG de l'écran courant (mise en cache tant que l'image ne change pas). */
@@ -1333,7 +1637,9 @@ const screenOpts = { port: 8788, open: true };
 let screenActive = false;
 let screenAborted = false;
 let screenStopSeq = 0;
+let screenKeySeq = 0;
 let lastScreenPush = 0;
+let lastPushedFrameSeq = -1; // évite de renvoyer une image identique
 let screenWindowOpened = false;
 const actions = [];
 const fileOpts = { path: null, forceNew: false, noSave: false };
@@ -1353,6 +1659,135 @@ function takeMods() {
     const m = pendingMods;
     pendingMods = { trace: null, traceIo: null, historyN: 0, traceLimit: null };
     return m;
+}
+
+// ---------------------------------------------------------------------------
+//  Scénario JSON (--scenario)
+//  Deux formes, reconnues au contenu :
+//   - options CLI à plat : "steps": [["--dsk","..."],["--wait","2"]]
+//   - mise en route + touches par trame :
+//       "presteps": [« options »], "steps": [[TRAME,"keydown","9:0"]]
+// ---------------------------------------------------------------------------
+
+// Blocs de touches à exécuter, dans l'ordre où les scénarios apparaissent.
+const scenarioBlocks = [];
+
+/** Numéro de trame : 1200, "1200" ou "frame1200". */
+function parseScenarioFrame(v, n) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < 0) fail(`--scenario : étape ${n} : trame négative (${v})`);
+        return Math.round(v);
+    }
+    const m = /^(?:frame)?\s*(\d+)$/i.exec(String(v).trim());
+    if (!m) fail(`--scenario : étape ${n} : numéro de trame attendu (reçu « ${v} »)`);
+    return Number(m[1]);
+}
+
+/** Lit un scénario : options à exécuter, étapes de touches et fin. */
+function readScenario(file) {
+    const full = path.resolve(process.cwd(), file);
+    if (!fs.existsSync(full)) fail(`--scenario : fichier introuvable : ${full}`);
+    let data;
+    try {
+        data = JSON.parse(fs.readFileSync(full, 'utf8'));
+    } catch (e) {
+        fail(`--scenario : JSON invalide (${full}) : ${e.message}`);
+    }
+    if (data && data.format !== undefined && data.format !== 'js-cpc-scenario') {
+        if (data.format === 'js-cpc-replay') {
+            fail(`--scenario : ce fichier est un replay clavier (js-cpc-replay). Écrivez un scénario js-cpc-scenario (voir le README), ou lancez-le avec --replay à la même étape du démarrage : ${full}`);
+        }
+        fail(`--scenario : format « js-cpc-scenario » attendu (reçu « ${data.format} »)`);
+    }
+    const steps = data && data.steps;
+    if (!Array.isArray(steps)) fail(`--scenario : champ « steps » attendu (tableau) : ${full}`);
+    const presteps = data.presteps;
+    if (presteps !== undefined && !Array.isArray(presteps)) {
+        fail(`--scenario : champ « presteps » attendu (tableau) : ${full}`);
+    }
+
+    // Forme par trames si « presteps » existe ou si chaque étape commence par un numéro.
+    const byFrame = presteps !== undefined
+        || steps.every((s) => Array.isArray(s) && /^(?:frame)?\s*\d+$/i.test(String(s[0]).trim()));
+
+    // Options CLI : les presteps, ou toutes les étapes de la forme à plat.
+    const args = [];
+    const addOption = (a, n) => {
+        if (typeof a !== 'string' && typeof a !== 'number') {
+            fail(`--scenario : étape ${n} invalide (arguments textuels attendus : ["--wait", "2"])`);
+        }
+        const s = String(a);
+        if (s === '--scenario' || s.startsWith('--scenario=') || s === '--scenario-steps') {
+            fail('--scenario : un scénario ne peut pas en charger un autre');
+        }
+        args.push(s);
+    };
+    for (const group of (byFrame ? [presteps || []] : [steps])) {
+        for (let n = 0; n < group.length; n++) {
+            const step = group[n];
+            for (const a of (Array.isArray(step) ? step : [step])) addOption(a, n + 1);
+        }
+    }
+
+    // Étapes de touches : [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"].
+    const keys = [];
+    if (byFrame) {
+        let last = 0;
+        for (let n = 0; n < steps.length; n++) {
+            const step = steps[n];
+            if (!Array.isArray(step) || step.length !== 3) {
+                fail(`--scenario : étape ${n + 1} : [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"] attendu`);
+            }
+            const frame = parseScenarioFrame(step[0], n + 1);
+            const what = String(step[1]).trim().toLowerCase();
+            if (what !== 'keydown' && what !== 'keyup') {
+                fail(`--scenario : étape ${n + 1} : action « keydown » ou « keyup » attendue (reçu « ${step[1]} »)`);
+            }
+            const key = String(step[2]).trim();
+            const pos = /^(\d+):(\d+)$/.exec(key);
+            if (pos) {
+                if (Number(pos[1]) > 9 || Number(pos[2]) > 7) {
+                    fail(`--scenario : étape ${n + 1} : position « ${key} » hors limites (ligne 0-9, colonne 0-7)`);
+                }
+            } else if (!key) {
+                fail(`--scenario : étape ${n + 1} : touche vide`);
+            }
+            if (frame < last) {
+                fail(`--scenario : étape ${n + 1} : trame ${frame} avant la trame ${last} (l'ordre doit être croissant)`);
+            }
+            last = frame;
+            keys.push({ frame, action: what, key });
+        }
+    }
+
+    let after = 0;
+    if (data.after !== undefined) {
+        after = Math.max(0, Math.round(decNum(String(data.after), 'champ « after »')));
+    }
+    return { args, keys, after };
+}
+
+// Développé avant le pré-scan des symboles : un scénario peut charger --sym.
+if (args.some((a) => a === '--scenario' || a.startsWith('--scenario='))) {
+    const expanded = [];
+    for (let si = 0; si < args.length; si++) {
+        const a = args[si];
+        if (a === '--scenario' || a.startsWith('--scenario=')) {
+            const file = a === '--scenario' ? args[++si] : a.slice('--scenario='.length);
+            if (!file) fail("l'option --scenario attend une valeur");
+            if (scenarioBlocks.length) fail('--scenario : un seul scénario à trames par commande');
+            const sc = readScenario(file);
+            expanded.push(...sc.args);
+            if (sc.keys.length) {
+                scenarioBlocks.push({ keys: sc.keys, after: sc.after });
+                expanded.push('--scenario-steps');
+            }
+        } else {
+            expanded.push(a);
+        }
+    }
+    args.length = 0;
+    args.push(...expanded);
 }
 
 // --sym est chargé avant l'analyse pour que les labels soient utilisables
@@ -1543,6 +1978,14 @@ for (let i = 0; i < args.length; i++) {
             actions.push({ type: 'run', label: 'frames', frames: n, bps: [], ...takeMods() });
             break;
         }
+        // Option interne : le bloc de touches d'un scénario par trames.
+        case '--scenario-steps': {
+            flag();
+            const block = scenarioBlocks.shift();
+            if (!block) fail('--scenario-steps : option interne réservée à --scenario');
+            actions.push({ type: 'scenarioSteps', steps: block.keys, after: block.after });
+            break;
+        }
         case '--ticks':
         case '--tstates': {
             const n = Math.max(1, Math.round(decNum(val(), 'nombre de T-states')));
@@ -1656,6 +2099,7 @@ for (let i = 0; i < args.length; i++) {
         case '--replay-stop': flag(); actions.push({ type: 'replayStop' }); break;
         case '--replay-record': flag(); actions.push({ type: 'replayRecord' }); break;
         case '--replay-save': actions.push({ type: 'replaySave', file: val() }); break;
+        case '--scenario-save': actions.push({ type: 'scenarioSave', file: val() }); break;
         case '--replay-info': flag(); actions.push({ type: 'replayInfo' }); break;
 
         // ---- registres et mémoire ------------------------------------------
@@ -2413,12 +2857,16 @@ async function executeRun(action) {
             if (wait > 0) await sleepMs(wait);
             nextPaceT = Emulator_Core.tStates + PACING_SLICE_TICKS;
             if (screenActive) {
-                if (Date.now() - lastScreenPush >= 200) await pushScreen({ running: true, message: 'simulation en cours' });
-                const c = await screenHttp('GET', `/__video/control?since=${screenStopSeq}`, null, 400);
-                if (c && c.json && c.json.stopSeq > screenStopSeq) {
-                    screenStopSeq = c.json.stopSeq;
-                    screenAborted = true;
-                    break;
+                if (Date.now() - lastScreenPush >= SCREEN_PUSH_MS) await pushScreen({ running: true, message: 'simulation en cours' });
+                const c = await screenHttp('GET', `/__video/control?since=${screenStopSeq}&sinceKey=${screenKeySeq}`, null, 400);
+                if (c && c.json) {
+                    if (Array.isArray(c.json.keys) && c.json.keys.length) applyLiveKeys(c.json.keys);
+                    if (Number.isFinite(c.json.keySeq)) screenKeySeq = c.json.keySeq;
+                    if (c.json.stopSeq > screenStopSeq) {
+                        screenStopSeq = c.json.stopSeq;
+                        screenAborted = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2451,7 +2899,9 @@ async function executeRun(action) {
     let historyEntries = null;
     if (useHistory) historyEntries = historyData(historyN);
 
-    if (jsonMode) {
+    if (action.quiet) {
+        // Avance silencieuse : les scénarios par trames affichent leurs propres lignes.
+    } else if (jsonMode) {
         const reason = hit ? 'breakpoint' : isTicks ? 'ticks' : isFrames ? 'frames' : (bps.length > 0 ? 'timeout' : (action.label === 'wait' ? 'wait' : 'timeout'));
         const result = {
             type: 'run',
@@ -2609,6 +3059,47 @@ function keyTap(name, holdMs) {
     releasePositionsReverse(positions);
 }
 
+/** Position matrice d'un nom de touche, ou null (touche inconnue : on ignore). */
+function resolveLiveKey(name) {
+    if (/^\d+:\d+$/.test(name)) {
+        const [line, bit] = name.split(':').map(Number);
+        return line < 0 || line > 9 || bit < 0 || bit > 7 ? null : { line, bit };
+    }
+    const code = KEY_ALIASES[name.toUpperCase()] || name;
+    return CPC_INPUT.keyboard.translateCode(code) || null;
+}
+
+/** Applique les touches envoyées par la fenêtre vidéo (appui/relâchement). */
+function applyLiveKeys(events) {
+    for (const ev of events) {
+        const name = ev && ev.key;
+        if (!name) continue;
+        if (ev.down) {
+            if (heldKeys.has(name)) continue;
+            const pos = resolveLiveKey(name);
+            if (!pos) continue;
+            heldKeys.set(name, [pos]);
+            pressPositions([pos]);
+        } else {
+            keyUp(name);
+        }
+    }
+}
+
+/**
+ * Termine la frappe AutoType en cours avant une touche explicite.
+ * `--type 'run"jeu' --key Enter` doit se lire « taper le texte, puis appuyer sur
+ * Entrée » : sans cette attente, la touche part au début de la frappe et le
+ * BASIC ne la voit pas.
+ */
+function flushAutoType(maxSeconds = 10) {
+    const kb = CPC_INPUT.keyboard;
+    const end = Emulator_Core.tStates + Math.round(maxSeconds * TICKS_PER_SECOND);
+    while (kb.isAutotyping() && !screenAborted && Emulator_Core.tStates < end) {
+        runTicks(PACING_SLICE_TICKS);
+    }
+}
+
 // ---------------------------------------------------------------------------
 //  Replay clavier (Input_Replay du moteur, format js-cpc-replay)
 // ---------------------------------------------------------------------------
@@ -2687,10 +3178,78 @@ function replaySaveFile(file) {
     if (R.state === 'recording') R.stopRecording();
     if (!R.hasRecording) fail('aucun enregistrement de replay à sauvegarder');
     const data = R.serialize();
+    // Pas de snapshot dans le fichier : un replay ne garde que les touches.
+    // L'état de départ se refait avec un scénario (--scenario).
+    delete data.snapshot;
     const full = path.resolve(process.cwd(), file);
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, JSON.stringify(data) + '\n', 'utf8');
     return { file, ...replayInfoData(), savedEvents: data.events.length };
+}
+
+// Options de la ligne de commande recopiées dans « presteps » d'un scénario enregistré.
+const SCENARIO_START_OPTIONS = new Set([
+    '--cpc', '--new', '--rom', '--machine', '--ram', '--crtc', '--cpr',
+    '--dsk', '--dsk-b', '--type', '--wait', '--key', '--keydown', '--keyup', '--enter',
+]);
+
+/** Options de démarrage déjà passées, avant le lancement de l'enregistrement. */
+function scenarioPresteps() {
+    const argv = process.argv.slice(2);
+    const steps = [];
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        // Les touches jouées après ce point sont datées en trames : pas de doublon ici.
+        if (a === '--replay-record' || a === '--replay' || a === '--replay-load') break;
+        if (!SCENARIO_START_OPTIONS.has(a)) continue;
+        if (a === '--new' || a === '--enter') { steps.push([a]); continue; }
+        if (i + 1 < argv.length) steps.push([a, argv[++i]]);
+    }
+    return steps;
+}
+
+/** Écrit l'enregistrement courant en scénario js-cpc-scenario (touches datées en trames). */
+function scenarioSaveFile(file) {
+    const R = replayApi();
+    if (R.state === 'recording') R.stopRecording();
+    if (!R.hasRecording) fail('aucun enregistrement à écrire en scénario');
+    const data = R.serialize();
+    const events = Array.isArray(data.events) ? data.events : [];
+    const frames = Array.isArray(data.frames) ? data.frames : [];
+    if (events.length === 0) fail('--scenario-save : aucune touche enregistrée');
+    if (frames.length !== events.length) {
+        fail('--scenario-save : cet enregistrement ne contient pas de numéro de trame. '
+            + 'Utilisez --replay-save pour le format js-cpc-replay.');
+    }
+
+    // [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"]
+    const steps = [];
+    let last = 0;
+    for (let i = 0; i < events.length; i++) {
+        const e = events[i];
+        const frame = Math.max(last, Math.max(0, Math.round(Number(frames[i]) || 0)));
+        last = frame;
+        steps.push([frame, e[3] ? 'keydown' : 'keyup', `${e[1]}:${e[2]}`]);
+    }
+    const endFrame = Math.max(last, Math.round(Number(data.endFrame) || 0));
+    const presteps = scenarioPresteps();
+    const lines = [
+        '{',
+        '  "format": "js-cpc-scenario",',
+        '  "version": 2,',
+        `  "title": ${JSON.stringify('Partie enregistrée le ' + new Date().toISOString().slice(0, 10))},`,
+        `  "note": ${JSON.stringify('Touches jouées à la main dans la fenêtre vidéo. La trame 0 est le début du scénario, juste après les presteps ; aucune image de départ (snapshot).')},`,
+        Array.isArray(presteps) && presteps.length
+            ? '  "presteps": [\n' + presteps.map((p) => '    ' + JSON.stringify(p)).join(',\n') + '\n  ],'
+            : '  "presteps": [],',
+        '  "steps": [\n' + steps.map((s) => '    ' + JSON.stringify(s)).join(',\n') + '\n  ],',
+        `  "after": ${endFrame - last}`,
+        '}',
+    ];
+    const full = path.resolve(process.cwd(), file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, lines.join('\n') + '\n', 'utf8');
+    return { file, ...replayInfoData(), savedSteps: steps.length, endFrame, after: endFrame - last };
 }
 
 // ---------------------------------------------------------------------------
@@ -4049,7 +4608,8 @@ if (loadedState) {
     applyState(loadedState);
     const t = Emulator_Core.tStates;
     log(`[cpc] machine chargée : ${fileOpts.path} — CPC ${bootConfig.machine === 'plus' ? '+' : '6128'}`
-        + ` · ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`);
+        + ` · ${(t / TICKS_PER_SECOND).toFixed(2)} s · PC=${hex(CPU_Z80.regPC)}`
+        + (Floppy_Drive_A.MediaIn ? ` · A: ${Floppy_Drive_A.fileName}` : ''));
 } else if (stateFilePath) {
     log(`[cpc] nouvelle machine : ${fileOpts.path} — CPC ${bootConfig.machine === 'plus' ? '+' : '6128'}`);
 }
@@ -4057,13 +4617,18 @@ interfaceEngineReady = true;
 screenActive = !!(await screenDaemonStatus());
 if (screenActive) {
     const c = await screenHttp('GET', '/__video/control', null, 400);
-    if (c && c.json && Number.isFinite(c.json.stopSeq)) screenStopSeq = c.json.stopSeq;
+    if (c && c.json) {
+        if (Number.isFinite(c.json.stopSeq)) screenStopSeq = c.json.stopSeq;
+        if (Number.isFinite(c.json.keySeq)) screenKeySeq = c.json.keySeq;
+    }
     await pushScreen({ message: 'prêt' });
 }
+if (screenActive) startScreenAudio();
 interfacePacing.enabled = !!interfaceHandle || screenActive;
 
 for (const action of actions) {
-    if (screenAborted) break;
+    // Après un arrêt par F5, on laisse passer --replay-save : la partie jouée est gardée.
+    if (screenAborted && action.type !== 'replaySave' && action.type !== 'scenarioSave') break;
     switch (action.type) {
         case 'dsk': {
             if (!stateFilePath) break; // en mode ponctuel, la disquette est déjà insérée au démarrage
@@ -4239,12 +4804,14 @@ for (const action of actions) {
         }
 
         case 'key': {
+            flushAutoType();
             keyTap(action.name, action.holdMs);
             log(`[key] ${action.name} ${action.holdMs} ms → PC=${hex(CPU_Z80.regPC)}`);
             break;
         }
 
         case 'keydown': {
+            flushAutoType();
             keyDown(action.name);
             log(`[keydown] ${action.name}`);
             break;
@@ -4253,6 +4820,45 @@ for (const action of actions) {
         case 'keyup': {
             keyUp(action.name);
             log(`[keyup] ${action.name}`);
+            break;
+        }
+
+        case 'scenarioSteps': {
+            const total = action.steps.length;
+            for (let n = 0; n < total; n++) {
+                const st = action.steps[n];
+                const cur = Video_Hardware.frameCounter;
+                if (st.frame > cur) {
+                    await executeRun({ type: 'run', label: 'frames', frames: st.frame - cur, bps: [], quiet: true });
+                    if (screenAborted) break;
+                } else if (st.frame < cur && n === 0) {
+                    log(`[scenario] trame ${st.frame} déjà passée (trame ${cur}) : appliquée aussitôt`);
+                }
+                if (st.action === 'keydown') {
+                    flushAutoType();
+                    keyDown(st.key);
+                } else {
+                    keyUp(st.key);
+                }
+                log(`[scenario] trame ${Video_Hardware.frameCounter} · ${st.action} ${st.key} · ${n + 1}/${total} → PC=${hex(CPU_Z80.regPC)}`);
+            }
+            if (action.after > 0 && !screenAborted) {
+                await executeRun({ type: 'run', label: 'frames', frames: action.after, bps: [], quiet: true });
+            }
+            const frameNow = Video_Hardware.frameCounter;
+            log(`[scenario] fin : trame ${frameNow} · T=${Emulator_Core.tStates} · PC=${hex(CPU_Z80.regPC)}`);
+            if (jsonMode) {
+                out(JSON.stringify({
+                    type: 'scenario',
+                    keys: total,
+                    frame: frameNow,
+                    tStates: Emulator_Core.tStates,
+                    seconds: Number((Emulator_Core.tStates / TICKS_PER_SECOND).toFixed(6)),
+                    pc: CPU_Z80.regPC,
+                    pcHex: hex(CPU_Z80.regPC),
+                    screen: screenHashInfo(),
+                }));
+            }
             break;
         }
 
@@ -4301,6 +4907,13 @@ for (const action of actions) {
             break;
         }
 
+        case 'scenarioSave': {
+            const result = scenarioSaveFile(action.file);
+            if (jsonMode) out(JSON.stringify({ type: 'scenarioSave', ...result }));
+            else log(`[scénario] écrit : ${action.file} — ${result.savedSteps} étape(s), after ${result.after}`);
+            break;
+        }
+
         case 'replayInfo': {
             const info = replayInfoData();
             if (jsonMode) out(JSON.stringify({ type: 'replayInfo', ...info }));
@@ -4320,6 +4933,7 @@ for (const action of actions) {
             const st = await screenDaemonStatus();
             if (st && st.viewer) screenWindowOpened = true; // une fenêtre suit déjà
             openScreenWindow();
+            lastPushedFrameSeq = -1; // le démon repart sans image
             await pushScreen({ message: 'sortie vidéo active' });
             log(`[screen] sortie vidéo active sur http://127.0.0.1:${screenOpts.port}/`);
             break;
