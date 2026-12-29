@@ -193,8 +193,8 @@ SCÉNARIO JSON (format js-cpc-scenario, lisible et modifiable à la main)
      "steps":[[1001,"keydown","9:0"],[1060,"keyup","9:0"]]}
   presteps  options CLI exécutées d'abord (--dsk, --type, --wait…), comme une ligne de
             commande ; une étape est un tableau d'arguments ou une chaîne seule.
-  steps     [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"] : la trame 0 est le début du
-            scénario ; TRAME accepte aussi "frame1200". LIGNE:COLONNE est la position
+  steps     [TRAME, "keydown"|"keyup", "LIGNE:COLONNE"] : les trames sont comptées
+            depuis le démarrage de la machine (presteps compris) ; TRAME accepte aussi "frame1200". LIGNE:COLONNE est la position
             brute du clavier CPC (ligne 0-9, colonne = bit 0-7) ; un nom de touche
             (KeyA, SPACE, FIRE1…) est aussi accepté.
   after     trames à exécuter après la dernière touche (facultatif, pour voir la fin).
@@ -818,6 +818,14 @@ async function closeInterfaceServer(server) {
 //  Sortie vidéo persistante (démon) — la fenêtre survit aux commandes CLI
 // ---------------------------------------------------------------------------
 
+/** Refuse les requêtes venues d'un autre site (Origin) ou d'un nom d'hôte détourné (Host). */
+function isLocalRequest(req) {
+    const local = /^(127\.0\.0\.1|localhost)(:\d+)?$/i;
+    const { host, origin } = req.headers;
+    if (host && !local.test(host)) return false;
+    return !origin || (origin.startsWith('http://') && local.test(origin.slice(7)));
+}
+
 function readRequestBody(req, limit = 8 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
         const chunks = [];
@@ -846,6 +854,7 @@ async function runScreenDaemon(port) {
     let lastViewerAt = 0;
     let status = { ready: false, running: false, message: 'en attente de commande' };
     const server = http.createServer(async (req, res) => {
+        if (!isLocalRequest(req)) { res.writeHead(403); res.end('Forbidden'); return; }
         let pathname = '/';
         let search = new URLSearchParams();
         try {
@@ -1195,6 +1204,7 @@ function interfaceStatusData() {
 /** Démarre le miroir vidéo ; la promesse waitClosed se résout à la fermeture de la fenêtre. */
 async function startInterfaceServer(opts) {
     const server = http.createServer((req, res) => {
+        if (!isLocalRequest(req)) { res.writeHead(403); res.end('Forbidden'); return; }
         if (req.method !== 'GET' && req.method !== 'HEAD') {
             res.writeHead(405, { 'Allow': 'GET, HEAD' });
             res.end('Method Not Allowed');
@@ -1276,7 +1286,7 @@ async function startInterfaceServer(opts) {
         await closeInterfaceServer(server);
         resolveClosed();
     };
-    process.once('SIGINT', () => { stop(); });
+    process.once('SIGINT', () => { if (!interfaceFinished) process.exit(130); stop(); });
     process.once('SIGTERM', () => { stop(); });
     if (!opts.open) {
         console.log('[interface] fenêtre non ouverte (--no-open) — Ctrl+C pour quitter');
@@ -1327,8 +1337,8 @@ function loadSymFile(file) {
         let line = rawLine.replace(/;.*$/, '').replace(/\/\/.*$/, '').trim();
         if (!line || line.startsWith('#')) continue;
         line = line.replace(/^DEF\s+/i, '');
-        let m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s+(?:equ\s+)?[=:]?\s*([#&$]?[0-9A-Fa-f]+h?)$/i.exec(line);
-        if (!m) m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s*[:=]\s*([#&$]?[0-9A-Fa-f]+h?)$/i.exec(line);
+        let m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s+(?:equ\s+)?[=:]?\s*((?:0x|[#&$])?[0-9A-Fa-f]+h?)$/i.exec(line);
+        if (!m) m = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@']*)\s*[:=]\s*((?:0x|[#&$])?[0-9A-Fa-f]+h?)$/i.exec(line);
         if (!m) continue;
         const label = m[1];
         if (/^(org|db|dw|defb|defw|include|incbin)$/i.test(label)) continue;
@@ -2415,8 +2425,8 @@ function currentConfig() {
         cpr: machineOpts.cpr ? path.resolve(process.cwd(), machineOpts.cpr) : null,
         joystick: machineOpts.joystick,
         ramKB: machineOpts.ramKB,
-        dskA: machineOpts.dskA,
-        dskB: machineOpts.dskB,
+        dskA: actions.find((a) => a.type === 'dsk' && a.drive === 'A')?.file ?? null,
+        dskB: actions.find((a) => a.type === 'dsk' && a.drive === 'B')?.file ?? null,
     };
 }
 
@@ -2882,8 +2892,7 @@ async function executeRun(action) {
     const framesElapsed = frameCounterNow - frameStart;
     const timedOut = !hit && !isTicks && !isFrames;
     const missedBreakpoint = !hit && !isTicks && !isFrames && bps.length > 0;
-    if (hit) breakpointMissed = false;
-    else if (missedBreakpoint) breakpointMissed = true;
+    if (missedBreakpoint) breakpointMissed = true;
 
     const describeEvent = (ev) => {
         if (!ev) return '';
@@ -2909,7 +2918,7 @@ async function executeRun(action) {
             hit: !!hit,
             reason,
             missed: missedBreakpoint,
-            timedOut: !hit && !isTicks && !isFrames,
+            timedOut: !hit && !isTicks && !isFrames && action.label !== 'wait',
             pc: pcNow,
             pcHex: hex(pcNow),
             pcSymbol: symbolFor(pcNow) || null,
@@ -3190,7 +3199,7 @@ function replaySaveFile(file) {
 // Options de la ligne de commande recopiées dans « presteps » d'un scénario enregistré.
 const SCENARIO_START_OPTIONS = new Set([
     '--cpc', '--new', '--rom', '--machine', '--ram', '--crtc', '--cpr',
-    '--dsk', '--dsk-b', '--type', '--wait', '--key', '--keydown', '--keyup', '--enter',
+    '--layout', '--no-joystick', '--frames', '--dsk', '--dsk-b', '--type', '--wait', '--key', '--keydown', '--keyup', '--enter',
 ]);
 
 /** Options de démarrage déjà passées, avant le lancement de l'enregistrement. */
@@ -3198,12 +3207,14 @@ function scenarioPresteps() {
     const argv = process.argv.slice(2);
     const steps = [];
     for (let i = 0; i < argv.length; i++) {
-        const a = argv[i];
+        const eq = argv[i].startsWith('--') ? argv[i].indexOf('=') : -1;
+        const a = eq < 0 ? argv[i] : argv[i].slice(0, eq);
         // Les touches jouées après ce point sont datées en trames : pas de doublon ici.
         if (a === '--replay-record' || a === '--replay' || a === '--replay-load') break;
         if (!SCENARIO_START_OPTIONS.has(a)) continue;
-        if (a === '--new' || a === '--enter') { steps.push([a]); continue; }
-        if (i + 1 < argv.length) steps.push([a, argv[++i]]);
+        if (a === '--new' || a === '--enter' || a === '--no-joystick') { steps.push([a]); continue; }
+        if (eq >= 0) steps.push([a, argv[i].slice(eq + 1)]);
+        else if (i + 1 < argv.length) steps.push([a, argv[++i]]);
     }
     return steps;
 }
@@ -3238,7 +3249,7 @@ function scenarioSaveFile(file) {
         '  "format": "js-cpc-scenario",',
         '  "version": 2,',
         `  "title": ${JSON.stringify('Partie enregistrée le ' + new Date().toISOString().slice(0, 10))},`,
-        `  "note": ${JSON.stringify('Touches jouées à la main dans la fenêtre vidéo. La trame 0 est le début du scénario, juste après les presteps ; aucune image de départ (snapshot).')},`,
+        `  "note": ${JSON.stringify('Touches jouées à la main dans la fenêtre vidéo. Les trames sont comptées depuis le démarrage de la machine, presteps compris ; aucune image de départ (snapshot).')},`,
         Array.isArray(presteps) && presteps.length
             ? '  "presteps": [\n' + presteps.map((p) => '    ' + JSON.stringify(p)).join(',\n') + '\n  ],'
             : '  "presteps": [],',
@@ -3616,8 +3627,8 @@ function serializeDisk(disk) {
                 buf[dOff + 4] = sec.st1 & 0xFF;
                 buf[dOff + 5] = sec.st2 & 0xFF;
                 const declared = sec.data.reduce((a, d) => a + d.length, 0);
-                buf[dOff + 6] = (declared >>> 8) & 0xFF;
-                buf[dOff + 7] = declared & 0xFF;
+                buf[dOff + 6] = declared & 0xFF;
+                buf[dOff + 7] = (declared >>> 8) & 0xFF;
                 for (const copy of sec.data) {
                     buf.set(copy, off);
                     off += copy.length;
@@ -3686,8 +3697,21 @@ function diskLinearSectors(disk) {
     return list;
 }
 
+/** Pistes réservées selon le format, reconnu au premier secteur de la piste 0. */
+function diskGeometry(disk) {
+    const first = disk.trackData[0] && disk.trackData[0][0];
+    const ids = first && first.sectors ? first.sectors.map((s) => s.id) : [];
+    const reserved = { 0xC1: 0, 0x41: 2, 0x01: 1 }[Math.min(...ids)];
+    if (reserved === undefined || disk.numSides !== 1) {
+        fail('format de disquette non pris en charge (DATA, SYSTEM ou IBM simple face attendu)');
+    }
+    let skip = 0;
+    for (let t = 0; t < reserved; t++) skip += disk.trackData[t]?.[0]?.sectors.length ?? 0;
+    return { skip };
+}
+
 function diskDirBytes(disk) {
-    const sectors = diskLinearSectors(disk);
+    const sectors = diskLinearSectors(disk).slice(diskGeometry(disk).skip);
     if (sectors.length < 4) fail('disquette non formatée : secteur de répertoire manquant');
     const dir = new Uint8Array(2048);
     for (let i = 0; i < 4; i++) {
@@ -3695,7 +3719,8 @@ function diskDirBytes(disk) {
         if (!d || d.length < 512) fail('secteur de répertoire invalide');
         dir.set(d.subarray(0, 512), i * 512);
     }
-    return { dir, sectors };
+    const totalBlocks = Math.min(DSK_TOTAL_BLOCKS, Math.floor(sectors.length / 2));
+    return { dir, sectors, totalBlocks };
 }
 
 function parseDosName(raw) {
@@ -3720,7 +3745,7 @@ function entryName(entry) {
 }
 
 function listDiskFiles(disk) {
-    const { dir } = diskDirBytes(disk);
+    const { dir, totalBlocks } = diskDirBytes(disk);
     const files = [];
     const seen = new Map();
     for (let e = 0; e < 64; e++) {
@@ -3737,7 +3762,7 @@ function listDiskFiles(disk) {
         let validBlocks = true;
         for (let i = 16; i < 32; i++) {
             const b = en[i];
-            if (b !== 0 && (b < 2 || b >= DSK_TOTAL_BLOCKS)) { validBlocks = false; break; }
+            if (b !== 0 && (b < 2 || b >= totalBlocks)) { validBlocks = false; break; }
         }
         if (!validBlocks) continue;
         const key = `${user}:${base}.${ext}`;
@@ -3841,7 +3866,7 @@ function doDskPut(letter, rawName, addr, length, withHeader = false, execAddr = 
     const exec = execAddr === null ? addr : execAddr;
     const headerBytes = withHeader ? buildAmsdosHeader(base, ext, addr, length, 2, exec) : null;
     const totalLength = length + (headerBytes ? 128 : 0);
-    const { dir, sectors } = diskDirBytes(disk);
+    const { dir, sectors, totalBlocks } = diskDirBytes(disk);
     const used = new Set();
     const freeEntries = [];
     for (let e = 0; e < 64; e++) {
@@ -3862,7 +3887,7 @@ function doDskPut(letter, rawName, addr, length, withHeader = false, execAddr = 
     const extentsNeeded = Math.ceil(blocksNeeded / 16);
     if (extentsNeeded > freeEntries.length) fail(`--dsk-put : pas assez d'entrées de répertoire libres (${freeEntries.length} pour ${extentsNeeded})`);
     const freeBlocks = [];
-    for (let b = 2; b < DSK_TOTAL_BLOCKS; b++) if (!used.has(b)) freeBlocks.push(b);
+    for (let b = 2; b < totalBlocks; b++) if (!used.has(b)) freeBlocks.push(b);
     if (blocksNeeded > freeBlocks.length) fail(`--dsk-put : pas assez de place sur la disquette (${blocksNeeded} blocs nécessaires, ${freeBlocks.length} libres)`);
     const allocated = freeBlocks.slice(0, blocksNeeded);
     // Écrit les données dans les blocs alloués (1 Ko = 2 secteurs de 512 octets).
@@ -4202,10 +4227,24 @@ function saveYm(file, seconds) {
     const frames = Math.max(1, Math.round(seconds * 50));
     const FRAME_TICKS = 20000; // 1/50 s à 1 MHz
     const regs = new Uint8Array(frames * 16);
-    for (let f = 0; f < frames; f++) {
-        runTicks(FRAME_TICKS);
-        const o = f * 16;
-        for (let r = 0; r < 14; r++) regs[o + r] = PSG_Sound_AY38910.Regs_Main[r] & 0xFF;
+    // Réécrire R13 relance l'enveloppe : le format YM note FF quand la machine ne l'a pas fait.
+    const psg = PSG_Sound_AY38910;
+    const writeRegister = psg.Write_Register;
+    let envWritten = false;
+    psg.Write_Register = function (val) {
+        if (this.Sel_Reg_Index === 13) envWritten = true;
+        return writeRegister.call(this, val);
+    };
+    try {
+        for (let f = 0; f < frames; f++) {
+            envWritten = false;
+            runTicks(FRAME_TICKS);
+            const o = f * 16;
+            for (let r = 0; r < 14; r++) regs[o + r] = psg.Regs_Main[r] & 0xFF;
+            if (f > 0 && !envWritten) regs[o + 13] = 0xFF;
+        }
+    } finally {
+        psg.Write_Register = writeRegister;
     }
     const head = Buffer.alloc(34);
     head.write('YM5!', 0, 'ascii');
@@ -4564,7 +4603,9 @@ function saveStateFile(file, state) {
     const json = JSON.stringify(state);
     const packed = zlib.gzipSync(Buffer.from(json, 'utf8'));
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, Buffer.concat([Buffer.from(STATE_MAGIC, 'utf8'), packed]));
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, Buffer.concat([Buffer.from(STATE_MAGIC, 'utf8'), packed]));
+    fs.renameSync(tmp, file);
 }
 
 function readStateFile(file) {
@@ -4631,7 +4672,6 @@ for (const action of actions) {
     if (screenAborted && action.type !== 'replaySave' && action.type !== 'scenarioSave') break;
     switch (action.type) {
         case 'dsk': {
-            if (!stateFilePath) break; // en mode ponctuel, la disquette est déjà insérée au démarrage
             const drive = action.drive === 'B' ? Floppy_Drive_B : Floppy_Drive_A;
             insertDisk(action.file, drive);
             if (drive === Floppy_Drive_B) Floppy_Drive_B.ready = true;
